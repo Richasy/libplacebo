@@ -884,11 +884,22 @@ struct pl_frame_mix {
 // increased by the corresponding ratio.
 static inline float pl_frame_mix_radius(const struct pl_render_params *params)
 {
-    // For backwards compatibility, allow !frame_mixer->kernel
-    if (!params->frame_mixer || !params->frame_mixer->kernel)
-        return 0.0;
+    float radius = 0.0f;
 
-    return params->frame_mixer->kernel->radius;
+    // For backwards compatibility, allow !frame_mixer->kernel
+    if (params->frame_mixer && params->frame_mixer->kernel)
+        radius = params->frame_mixer->kernel->radius;
+
+    // Duplicate-frame / anime cadence collapsing needs up to 3 frames of
+    // lookahead/lookbehind to span 2s/3s repeated frames.
+    if (params->frame_interp_params &&
+        params->frame_interp_params->dedup_threshold > 0.0f &&
+        radius < 3.0f)
+    {
+        radius = 3.0f;
+    }
+
+    return radius;
 }
 
 // Find closest frame to current PTS by zero-order hold semantics, or NULL.

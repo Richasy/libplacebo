@@ -56,6 +56,28 @@ struct icc_state {
     uint64_t error; // set to profile signature on failure
 };
 
+#define DEDUP_THUMB_DIM   32
+#define DEDUP_THUMB_SIZE  (DEDUP_THUMB_DIM * DEDUP_THUMB_DIM)
+#define DEDUP_THUMB_SLOTS 16
+#define MAX_DEDUP_RUN     3
+
+struct frame_thumb {
+    uint64_t signature;
+    uint64_t last_use;
+    pl_buf buf;
+    pl_buf readback; // fallback when storable + host_readable is unsupported
+    float luma[DEDUP_THUMB_SIZE];
+    bool occupied;
+    bool valid;
+    bool pending;
+};
+
+struct frame_dup_entry {
+    uint64_t signature;
+    uint8_t run_pos; // 0 = distinct start, 1..2 = 2s/3s repeat, >= 3 = long hold
+    bool occupied;
+};
+
 struct pl_renderer_t {
     pl_gpu gpu;
     pl_dispatch dp;
@@ -89,6 +111,13 @@ struct pl_renderer_t {
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
     PL_ARRAY(pl_tex) frame_fbos;
+
+    // Lightweight thumbnail & cadence cache for duplicate-frame collapsing
+    struct frame_thumb thumbs[DEDUP_THUMB_SLOTS];
+    uint64_t thumb_clock;
+    struct frame_dup_entry dup_hist[DEDUP_THUMB_SLOTS];
+    int dup_hist_head;
+    float dup_hist_thresh;
 
     // For debugging / logging purposes
     int prev_dither;
@@ -157,6 +186,15 @@ static void renderer_uninit(pl_renderer rr)
     for (int i = 0; i < rr->frame_fbos.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
     rr->frames.num = rr->frame_fbos.num = 0;
+
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        pl_buf_destroy(rr->gpu, &rr->thumbs[i].buf);
+        pl_buf_destroy(rr->gpu, &rr->thumbs[i].readback);
+    }
+    memset(rr->thumbs, 0, sizeof(rr->thumbs));
+    memset(rr->dup_hist, 0, sizeof(rr->dup_hist));
+    rr->thumb_clock = 0;
+    rr->dup_hist_head = 0;
 
     // Free all shader resource objects
     pl_shader_obj_destroy(&rr->tone_map_state);
@@ -228,6 +266,14 @@ void pl_renderer_flush_cache(pl_renderer rr)
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     rr->frames.num = 0;
+
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        rr->thumbs[i].occupied = false;
+        rr->thumbs[i].valid = false;
+        rr->thumbs[i].pending = false;
+    }
+    memset(rr->dup_hist, 0, sizeof(rr->dup_hist));
+    rr->dup_hist_head = 0;
 
     pl_reset_detected_peak(rr->tone_map_state);
     pl_motion_reset(rr->motion_state);
@@ -3582,6 +3628,7 @@ static void release_frame(struct pass_state *pass, struct pl_frame *frame,
 static void pass_uninit(struct pass_state *pass)
 {
     pl_renderer rr = pass->rr;
+    pl_dispatch_callback(rr->dp, NULL, NULL);
     pl_dispatch_abort(rr->dp, &pass->img.sh);
     release_frame(pass, &pass->enhancement_layer, &pass->acquired.enhancement_layer);
     release_frame(pass, &pass->next, &pass->acquired.next);
@@ -4023,17 +4070,374 @@ static struct params_info render_params_info(const struct pl_render_params *para
 // a restart. Fall back to `frame_mixer` in this vsync.
 #define MAX_INTERP_SPAN 3.0
 
+static const struct pl_buffer_var dedup_thumb_var = {
+    .var = {
+        .name  = "thumb_vals",
+        .type  = PL_VAR_FLOAT,
+        .dim_v = 1,
+        .dim_m = 1,
+        .dim_a = DEDUP_THUMB_SIZE,
+    },
+    .layout = {
+        .offset = 0,
+        .size   = DEDUP_THUMB_SIZE * sizeof(float),
+        .stride = sizeof(float),
+    },
+};
+
+static struct frame_thumb *find_thumb_slot(pl_renderer rr, uint64_t sig)
+{
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        if (rr->thumbs[i].occupied && rr->thumbs[i].signature == sig) {
+            rr->thumbs[i].last_use = ++rr->thumb_clock;
+            return &rr->thumbs[i];
+        }
+    }
+    return NULL;
+}
+
+static bool finish_thumb_readback(pl_renderer rr, struct frame_thumb *slot,
+                                  bool force)
+{
+    if (slot->valid)
+        return true;
+    if (!slot->pending)
+        return false;
+
+    pl_buf rbuf = slot->readback ? slot->readback : slot->buf;
+    if (!rbuf) {
+        slot->pending = false;
+        return false;
+    }
+
+    if (!force && pl_buf_poll(rr->gpu, rbuf, 0))
+        return false;
+
+    bool ok = pl_buf_read(rr->gpu, rbuf, 0, slot->luma, sizeof(slot->luma));
+    slot->pending = false;
+    slot->valid = ok;
+    return ok;
+}
+
+static void drain_ready_thumbs(pl_renderer rr)
+{
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        if (rr->thumbs[i].occupied && rr->thumbs[i].pending)
+            finish_thumb_readback(rr, &rr->thumbs[i], false);
+    }
+}
+
+static struct frame_thumb *dispatch_frame_thumb(pl_renderer rr,
+                                                const struct pl_frame *img,
+                                                uint64_t sig)
+{
+    struct frame_thumb *slot = find_thumb_slot(rr, sig);
+    if (slot)
+        return slot;
+
+    if (!rr->gpu->glsl.compute || !img)
+        return NULL;
+
+    // Pick an empty or least-recently-used slot
+    slot = &rr->thumbs[0];
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        if (!rr->thumbs[i].occupied) {
+            slot = &rr->thumbs[i];
+            break;
+        }
+        if (rr->thumbs[i].last_use < slot->last_use)
+            slot = &rr->thumbs[i];
+    }
+
+    // Lazily allocate tiny 4 KB thumbnail buffer with D3D11/Vulkan fallback
+    if (!slot->buf) {
+        slot->buf = pl_buf_create(rr->gpu, pl_buf_params(
+            .size          = sizeof(slot->luma),
+            .memory_type   = PL_BUF_MEM_DEVICE,
+            .storable      = true,
+            .host_readable = true,
+            .debug_tag     = PL_DEBUG_TAG,
+        ));
+        if (!slot->buf) {
+            slot->readback = pl_buf_create(rr->gpu, pl_buf_params(
+                .size          = sizeof(slot->luma),
+                .host_readable = true,
+                .debug_tag     = PL_DEBUG_TAG,
+            ));
+            if (slot->readback) {
+                slot->buf = pl_buf_create(rr->gpu, pl_buf_params(
+                    .size      = sizeof(slot->luma),
+                    .storable  = true,
+                    .debug_tag = PL_DEBUG_TAG,
+                ));
+            }
+        }
+        if (!slot->buf) {
+            pl_buf_destroy(rr->gpu, &slot->readback);
+            return NULL;
+        }
+    }
+
+    slot->occupied = false;
+    slot->valid = false;
+    slot->pending = false;
+
+    struct pl_frame copy = *img;
+    bool ok = false;
+    bool attempted_acquire = copy.acquire != NULL;
+    if (attempted_acquire && !copy.acquire(rr->gpu, &copy))
+        goto release;
+
+    int ref = frame_ref(&copy);
+    if (ref < 0 || ref >= copy.num_planes)
+        goto release;
+
+    const struct pl_plane *plane = &copy.planes[ref];
+    pl_tex tex = plane->texture;
+    if (!tex || !tex->params.sampleable || tex->params.w <= 0 || tex->params.h <= 0)
+        goto release;
+    if (tex->params.format->type == PL_FMT_SINT ||
+        tex->params.format->type == PL_FMT_UINT)
+        goto release;
+
+    pl_rect2df crop = copy.crop;
+    if (!crop.x0 && !crop.x1)
+        crop.x1 = tex->params.w;
+    if (!crop.y0 && !crop.y1)
+        crop.y1 = tex->params.h;
+
+    float u0 = crop.x0 / tex->params.w;
+    float v0 = crop.y0 / tex->params.h;
+    float du = (crop.x1 - crop.x0) / tex->params.w;
+    float dv = (crop.y1 - crop.y0) / tex->params.h;
+
+    struct pl_color_repr repr = copy.repr;
+    float bit_scale = pl_color_repr_normalize(&repr);
+    if (!(bit_scale > 0.0f))
+        bit_scale = 1.0f;
+
+    bool is_ycbcr = pl_color_system_is_ycbcr_like(copy.repr.sys);
+    int y_comp = 0;
+    int rgb_comp[3] = { 0, 1, 2 };
+    if (is_ycbcr) {
+        for (int c = 0; c < plane->components; c++) {
+            if (plane->component_mapping[c] == PL_CHANNEL_Y) {
+                y_comp = c;
+                break;
+            }
+        }
+    } else if (plane->components >= 3) {
+        for (int c = 0; c < plane->components; c++) {
+            int m = plane->component_mapping[c];
+            if (m >= 0 && m < 3)
+                rgb_comp[m] = c;
+        }
+    }
+
+    bool is_rgb = !is_ycbcr && plane->components >= 3;
+    bool is_linear = copy.color.transfer == PL_COLOR_TRC_LINEAR;
+
+    pl_shader sh = pl_dispatch_begin(rr->dp);
+    sh->output = PL_SHADER_SIG_NONE;
+    sh_describe(sh, "frame dedup thumbnail");
+    if (!sh_try_compute(sh, 8, 8, false, 0)) {
+        pl_dispatch_abort(rr->dp, &sh);
+        goto release;
+    }
+
+    enum pl_tex_sample_mode smode = (tex->params.format->caps & PL_FMT_CAP_LINEAR)
+                                    ? PL_TEX_SAMPLE_LINEAR : PL_TEX_SAMPLE_NEAREST;
+    ident_t src = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP, smode,
+                          "thumb_src", NULL, NULL, NULL);
+    if (!src) {
+        pl_dispatch_abort(rr->dp, &sh);
+        goto release;
+    }
+
+    sh_desc(sh, (struct pl_shader_desc) {
+        .desc = {
+            .name   = "ThumbBuf",
+            .type   = PL_DESC_BUF_STORAGE,
+            .access = PL_DESC_ACCESS_WRITEONLY,
+        },
+        .binding.object  = slot->buf,
+        .buffer_vars     = (struct pl_buffer_var *) &dedup_thumb_var,
+        .num_buffer_vars = 1,
+    });
+
+    GLSL("ivec2 tid = ivec2(gl_GlobalInvocationID.xy);                      \n"
+         "if (tid.x < %d && tid.y < %d) {                                   \n"
+         "    vec2 base = vec2("$", "$");                                   \n"
+         "    vec2 span = vec2("$", "$");                                   \n"
+         "    float bscale = "$";                                           \n"
+         "    float sum = 0.0;                                              \n"
+         "    for (int oy = 0; oy < 4; oy++) {                              \n"
+         "        for (int ox = 0; ox < 4; ox++) {                          \n"
+         "            vec2 cell = (vec2(tid) + (vec2(ox, oy) + 0.5) * 0.25) \n"
+         "                        / float(%d);                              \n"
+         "            vec2 uv = clamp(base + cell * span, 0.0, 1.0);        \n"
+         "            vec4 s = textureLod("$", uv, 0.0);                    \n",
+         DEDUP_THUMB_DIM, DEDUP_THUMB_DIM,
+         SH_FLOAT_DYN(u0), SH_FLOAT_DYN(v0),
+         SH_FLOAT_DYN(du), SH_FLOAT_DYN(dv),
+         SH_FLOAT_DYN(bit_scale),
+         DEDUP_THUMB_DIM, src);
+
+    if (is_rgb) {
+        GLSL("            float y = (0.2126 * s[%d] + 0.7152 * s[%d]        \n"
+             "                       + 0.0722 * s[%d]) * bscale;            \n",
+             rgb_comp[0], rgb_comp[1], rgb_comp[2]);
+    } else {
+        GLSL("            float y = s[%d] * bscale;                         \n",
+             y_comp);
+    }
+
+    if (is_linear)
+        GLSL("            y = sqrt(max(y, 0.0));                            \n");
+
+    GLSL("            sum += clamp(y, 0.0, 1.0);                            \n"
+         "        }                                                         \n"
+         "    }                                                             \n"
+         "    thumb_vals[tid.y * %d + tid.x] = sum * (1.0 / 16.0);          \n"
+         "}                                                                 \n",
+         DEDUP_THUMB_DIM);
+
+    // Clear any stale dispatch callback before running out-of-pass compute.
+    pl_dispatch_callback(rr->dp, NULL, NULL);
+    ok = pl_dispatch_compute(rr->dp, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = DEDUP_THUMB_DIM,
+        .height = DEDUP_THUMB_DIM,
+    ));
+
+    if (ok && slot->readback)
+        pl_buf_copy(rr->gpu, slot->readback, 0, slot->buf, 0, sizeof(slot->luma));
+
+release:
+    if (attempted_acquire && copy.release)
+        copy.release(rr->gpu, &copy);
+
+    if (!ok)
+        return NULL;
+
+    slot->signature = sig;
+    slot->last_use = ++rr->thumb_clock;
+    slot->occupied = true;
+    slot->pending = true;
+    slot->valid = false;
+    return slot;
+}
+
+static bool thumbs_are_dup(const struct frame_thumb *a,
+                           const struct frame_thumb *b, float thresh)
+{
+    float sum = 0.0f;
+    float max_diff = 0.0f;
+    for (int i = 0; i < DEDUP_THUMB_SIZE; i++) {
+        float d = fabsf(a->luma[i] - b->luma[i]);
+        sum += d;
+        if (d > max_diff)
+            max_diff = d;
+    }
+
+    float mad = sum * (1.0f / DEDUP_THUMB_SIZE);
+    return mad <= thresh && max_diff <= thresh * 4.0f;
+}
+
+static bool frames_are_dup(pl_renderer rr, const struct pl_frame_mix *images,
+                           int idx_a, int idx_b, float thresh, bool force)
+{
+    if (idx_a == idx_b)
+        return true;
+    if (pl_rotation_normalize(images->frames[idx_a]->rotation -
+                              images->frames[idx_b]->rotation))
+        return false;
+    if (images->signatures[idx_a] == images->signatures[idx_b])
+        return true;
+
+    struct frame_thumb *ta = dispatch_frame_thumb(rr, images->frames[idx_a],
+                                                  images->signatures[idx_a]);
+    struct frame_thumb *tb = dispatch_frame_thumb(rr, images->frames[idx_b],
+                                                  images->signatures[idx_b]);
+    if (!ta || !tb)
+        return false;
+    if (!finish_thumb_readback(rr, ta, force) ||
+        !finish_thumb_readback(rr, tb, force))
+        return false;
+
+    return thumbs_are_dup(ta, tb, thresh);
+}
+
+static int lookup_dup_run_pos(const pl_renderer rr, uint64_t sig)
+{
+    for (int i = 0; i < DEDUP_THUMB_SLOTS; i++) {
+        if (rr->dup_hist[i].occupied && rr->dup_hist[i].signature == sig)
+            return rr->dup_hist[i].run_pos;
+    }
+    return -1;
+}
+
+static void record_dup_run_pos(pl_renderer rr, uint64_t sig, int run_pos)
+{
+    if (lookup_dup_run_pos(rr, sig) >= 0)
+        return;
+
+    struct frame_dup_entry *e = &rr->dup_hist[rr->dup_hist_head];
+    e->signature = sig;
+    e->run_pos = (uint8_t) PL_CLAMP(run_pos, 0, 255);
+    e->occupied = true;
+    rr->dup_hist_head = (rr->dup_hist_head + 1) % DEDUP_THUMB_SLOTS;
+}
+
+static void update_dup_history(pl_renderer rr, const struct pl_frame_mix *images,
+                               float thresh)
+{
+    for (int i = 0; i < images->num_frames; i++) {
+        uint64_t sig = images->signatures[i];
+        if (lookup_dup_run_pos(rr, sig) >= 0)
+            continue;
+
+        if (i == 0) {
+            record_dup_run_pos(rr, sig, 0);
+            continue;
+        }
+
+        // Only update opportunistically from already-ready thumbnails so we
+        // never stall on newly prefetched lookahead frames.
+        struct frame_thumb *prev = find_thumb_slot(rr, images->signatures[i - 1]);
+        struct frame_thumb *curr = find_thumb_slot(rr, sig);
+        if (!prev || !prev->valid || !curr || !curr->valid)
+            continue;
+
+        bool dup = images->signatures[i - 1] == sig ||
+                   (!pl_rotation_normalize(images->frames[i - 1]->rotation -
+                                           images->frames[i]->rotation) &&
+                    thumbs_are_dup(prev, curr, thresh));
+        int prev_pos = lookup_dup_run_pos(rr, images->signatures[i - 1]);
+        if (prev_pos < 0)
+            prev_pos = 0;
+        record_dup_run_pos(rr, sig, dup ? prev_pos + 1 : 0);
+    }
+}
+
 // Find the pair of frames that appear before and after the current vsync. This
 // pair will be used for frame interpolation. `out_t` is a value in [0,1]
 // that represents the time t that this vsync is occurring between the two
 // frames.
 //
+// When `interp_params->dedup_threshold > 0`, consecutive near-duplicate frames
+// (up to 3 identical frames, e.g. 2s/3s anime cadence) are collapsed into one
+// continuous span so playback interpolates smoothly across the full duration
+// instead of alternating freezes and double-speed jumps. Long static holds
+// (> 3 consecutive identical frames) are left un-collapsed.
+//
 // Returns false if `images` does not contain a frame occurring before and
 // after this vsync, or if that pair can't be interpolated between.
 //
 // Assumes `images->timestamps` is sorted.
-static bool find_interp_pair(const struct pl_frame_mix *images, int *out_a,
-                             int *out_b, float *out_t)
+static bool find_interp_pair(pl_renderer rr, const struct pl_frame_mix *images,
+                             const struct pl_frame_interp_params *interp_params,
+                             int *out_a, int *out_b, float *out_t)
 {
     int a = -1;
     for (int i = 0; i < images->num_frames; i++) {
@@ -4045,24 +4449,81 @@ static bool find_interp_pair(const struct pl_frame_mix *images, int *out_a,
     if (a < 0 || a + 1 >= images->num_frames)
         return false;
 
+    int b = a + 1;
+    const float dedup_thresh = interp_params ? interp_params->dedup_threshold : 0.0f;
+
+    if (dedup_thresh > 0.0f && rr->gpu->glsl.compute) {
+        if (rr->dup_hist_thresh != dedup_thresh) {
+            memset(rr->dup_hist, 0, sizeof(rr->dup_hist));
+            rr->dup_hist_head = 0;
+            rr->dup_hist_thresh = dedup_thresh;
+        }
+        drain_ready_thumbs(rr);
+
+        // Prefetch thumbnails asynchronously for frames in the cadence window
+        int win_lo = PL_MAX(0, a - MAX_DEDUP_RUN);
+        int win_hi = PL_MIN(images->num_frames - 1, a + MAX_DEDUP_RUN + 1);
+        for (int i = win_lo; i <= win_hi; i++)
+            dispatch_frame_thumb(rr, images->frames[i], images->signatures[i]);
+
+        update_dup_history(rr, images, dedup_thresh);
+
+        // Segment runs strictly along adjacent edges (k-1, k), matching
+        // update_dup_history() so every run forms a consistent equivalence
+        // class and interpolation progress `t` is monotonic across vsyncs.
+        int span_a = a;
+        while (span_a > 0 && (a - span_a) < MAX_DEDUP_RUN &&
+               frames_are_dup(rr, images, span_a - 1, span_a, dedup_thresh, true))
+        {
+            span_a--;
+        }
+
+        int span_b = a + 1;
+        while (span_b < images->num_frames && (span_b - span_a) <= MAX_DEDUP_RUN &&
+               frames_are_dup(rr, images, span_b - 1, span_b, dedup_thresh, true))
+        {
+            span_b++;
+        }
+
+        update_dup_history(rr, images, dedup_thresh);
+
+        int run_len = span_b - span_a;
+        int prior_run = lookup_dup_run_pos(rr, images->signatures[span_a]);
+        if (prior_run < 0)
+            prior_run = 0;
+        int total_run = prior_run + run_len;
+
+        if (run_len > 1) {
+            if (span_b < images->num_frames && total_run <= MAX_DEDUP_RUN) {
+                // Verified 2s/3s cadence span: collapse [span_a .. span_b]
+                a = span_a;
+                b = span_b;
+            } else if (frames_are_dup(rr, images, a, a + 1, dedup_thresh, true)) {
+                // Inside a long static hold or duplicate tail: skip motion
+                return false;
+            }
+        }
+    }
+
     const double ts_a = images->timestamps[a];
-    const double ts_b = images->timestamps[a + 1];
+    const double ts_b = images->timestamps[b];
     const double frame_duration = ts_b - ts_a;
-    if (frame_duration <= 0.0 || frame_duration > MAX_INTERP_SPAN)
+    const double max_span = (b - a > 1) ? (MAX_DEDUP_RUN + 0.5) : MAX_INTERP_SPAN;
+    if (frame_duration <= 0.0 || frame_duration > max_span)
         return false;
 
     // A repeated frame has no motion to interpolate, so use `frame_mixer` for
     // this vsync instead.
-    if (images->signatures[a] == images->signatures[a + 1])
+    if (images->signatures[a] == images->signatures[b])
         return false;
 
     // `pl_render_image_mix` can't combine frames with different rotations.
     if (pl_rotation_normalize(images->frames[a]->rotation -
-                              images->frames[a + 1]->rotation))
+                              images->frames[b]->rotation))
         return false;
 
     *out_a = a;
-    *out_b = a + 1;
+    *out_b = b;
     *out_t = PL_CLAMP(-ts_a / frame_duration, 0.0, 1.0);
     return true;
 }
@@ -4162,7 +4623,8 @@ restart: ;
     // interpolation fails.
     bool interp = params->frame_interp_params && images->num_frames > 1 &&
                   !(rr->errors & PL_RENDER_ERR_FRAME_INTERPOLATION) &&
-                  find_interp_pair(images, &interp_a, &interp_b, &interp_t);
+                  find_interp_pair(rr, images, params->frame_interp_params,
+                                   &interp_a, &interp_b, &interp_t);
 
     // Traverse the input frames and determine/prepare the ones we need
     bool single_frame = (!interp && !params->frame_mixer) ||

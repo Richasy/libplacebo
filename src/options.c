@@ -1268,7 +1268,8 @@ const struct pl_opt_t pl_option_list[] = {
                {"fast",    &pl_frame_interp_fast_params})),
     OPT_ENUM("frame_interp_algo", "Frame interpolation algorithm", frame_interp_params.algo, LIST(
              {"gather",         PL_FRAME_INTERP_GATHER},
-             {"visualize",      PL_FRAME_INTERP_VISUALIZE})),
+             {"visualize",      PL_FRAME_INTERP_VISUALIZE},
+             {"splat",          PL_FRAME_INTERP_SPLAT})),
     OPT_ENUM("frame_interp_visualize", "Frame interpolation visualization mode", frame_interp_params.visualize, LIST(
              {"flow",           PL_MOTION_VISUALIZE_FLOW},
              {"quality",        PL_MOTION_VISUALIZE_QUALITY},
@@ -1279,6 +1280,10 @@ const struct pl_opt_t pl_option_list[] = {
             frame_interp_params.trace_steps, .min = 0, .max = 16),
     OPT_BOOL("frame_interp_bicubic", "Gather interpolation bicubic sampling",
              frame_interp_params.bicubic),
+    OPT_FLOAT("frame_interp_dedup_threshold", "Duplicate frame collapsing threshold",
+              frame_interp_params.dedup_threshold, .min = 0.0, .max = 0.1),
+    OPT_FLOAT("frame_interp_edge_protect", "Static overlay and motion edge protection",
+              frame_interp_params.edge_protect, .min = 0.0, .max = 1.0),
     OPT_INT("motion_block_size_coarse", "Motion estimation block size",
             frame_interp_params.motion.block_size_coarse, .min = 2, .max = 64),
     OPT_INT("motion_block_size_fine", "Motion estimation block size (refined)",

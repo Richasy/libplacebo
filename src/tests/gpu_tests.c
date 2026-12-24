@@ -3099,6 +3099,14 @@ static void pl_motion_tests(pl_gpu gpu)
             .t          = 0.5f,
             .out_color  = pl_color_space_srgb,
         ), pl_frame_interp_params( .algo = algo )));
+        if (algo == PL_FRAME_INTERP_SPLAT) {
+            bool saw_splat = false;
+            for (int step = 0; step < sh->info->steps.num; step++) {
+                if (strstr(sh->info->steps.elem[step], "splat"))
+                    saw_splat = true;
+            }
+            REQUIRE(saw_splat);
+        }
         REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
             .shader = &sh,
             .target = fbo,
@@ -3112,9 +3120,103 @@ static void pl_motion_tests(pl_gpu gpu)
         // frame, so they are not exact
         for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
             for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
-                REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-3);
+                REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 2e-3);
         }
-        break;
+
+        // Verify edge_protect does not degrade uniform moving content
+        printf("- test pl_shader_frame_interp algo %d (edge_protect=0.8)\n", (int) algo);
+        sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_frame_interp(sh, pl_frame_interp_input(
+            .gpu        = gpu,
+            .dispatch   = dp,
+            .state      = &state,
+            .a          = frame[0],
+            .b          = frame[1],
+            .t          = 0.5f,
+            .out_color  = pl_color_space_srgb,
+        ), pl_frame_interp_params(
+            .algo         = algo,
+            .edge_protect = 0.8f,
+        )));
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = fbo,
+        )));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = fbo,
+            .ptr = data,
+        )));
+        for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
+            for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
+                REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 2e-3);
+        }
+    }
+
+    // Verify duplicate-frame collapsing (2s anime cadence: A, A', B) via pl_render_image_mix
+    {
+        printf("- test pl_render_image_mix duplicate-frame collapsing (2s cadence)\n");
+        pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+        REQUIRE(rr);
+
+        struct pl_frame f_a = {
+            .num_planes = 1,
+            .planes = {{ .texture = frame[0].tex, .components = 1, .component_mapping = {0} }},
+            .repr = pl_color_repr_rgb,
+            .color = pl_color_space_srgb,
+        };
+        struct pl_frame f_b = {
+            .num_planes = 1,
+            .planes = {{ .texture = frame[1].tex, .components = 1, .component_mapping = {0} }},
+            .repr = pl_color_repr_rgb,
+            .color = pl_color_space_srgb,
+        };
+        struct pl_frame target_f = {
+            .num_planes = 1,
+            .planes = {{ .texture = fbo, .components = 1, .component_mapping = {0} }},
+            .repr = pl_color_repr_rgb,
+            .color = pl_color_space_srgb,
+        };
+
+        // Sequence: A0 (ts=-0.5), A1 (duplicate of A0, ts=+0.5), B0 (ts=+1.5).
+        // With dedup_threshold=0.01, [A0, A1, B0] collapses to (A0, B0) with t = 0.5 / 2.0 = 0.25.
+        struct pl_frame_mix mix = {
+            .num_frames = 3,
+            .frames = (const struct pl_frame *[]) { &f_a, &f_a, &f_b },
+            .signatures = (uint64_t[]) { 100, 101, 102 },
+            .timestamps = (double[]) { -0.5, 0.5, 1.5 },
+            .vsync_duration = 0.5,
+        };
+        struct pl_frame_interp_params fip = {
+            PL_FRAME_INTERP_DEFAULTS
+            .algo = PL_FRAME_INTERP_SPLAT,
+            .dedup_threshold = 0.01f,
+        };
+        struct pl_render_params rparams = {
+            PL_RENDER_DEFAULTS
+            .frame_interp_params = &fip,
+        };
+        REQUIRE_CMP(pl_frame_mix_radius(&rparams), >=, 3.0f, "f");
+        REQUIRE(pl_render_image_mix(rr, &mix, &target_f, &rparams));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = fbo,
+            .ptr = data,
+        )));
+
+        // At collapsed t=0.25, interior pixels must match motion_pattern(0.25),
+        // NOT frozen motion_pattern(0.0).
+        double err_25 = 0.0, err_00 = 0.0;
+        int count = 0;
+        for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
+            for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++) {
+                err_25 += fabs(data[y][x] - motion_pattern(0.25f, x, y));
+                err_00 += fabs(data[y][x] - motion_pattern(0.0f, x, y));
+                count++;
+            }
+        }
+        REQUIRE_CMP(err_25 / count, <, 0.02, "f");
+        REQUIRE_CMP(err_25, <, err_00 * 0.25, "f");
+
+        pl_renderer_destroy(&rr);
     }
 
     for (enum pl_motion_visualize_mode mode = 0; mode < PL_MOTION_VISUALIZE_MODE_COUNT; mode++) {

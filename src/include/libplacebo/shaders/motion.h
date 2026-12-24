@@ -179,6 +179,11 @@ PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
 PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
                             float *scale_x, float *scale_y);
 
+// Feature macros for fork-specific motion interpolation extensions.
+#define PL_HAVE_FRAME_INTERP_SPLAT 1
+#define PL_HAVE_FRAME_INTERP_DEDUP 1
+#define PL_HAVE_FRAME_INTERP_EDGE_PROTECT 1
+
 // Algorithm used for frame interpolation when enabled.
 enum pl_frame_interp_algo {
     // Every pixel is gathered from both frames, along the motion vectors
@@ -188,6 +193,11 @@ enum pl_frame_interp_algo {
     // Debugging aid to visualize the flow field or its metadata, as selected
     // by `pl_frame_interp_params.visualize`.
     PL_FRAME_INTERP_VISUALIZE,
+
+    // Softmax-weighted bidirectional forward splatting of the intermediate
+    // flow field with occlusion-aware gather hole-fill fallback. Better
+    // preserves fast-moving foreground objects and sharp motion boundaries.
+    PL_FRAME_INTERP_SPLAT,
 
     PL_FRAME_INTERP_ALGO_COUNT,
 };
@@ -242,6 +252,19 @@ struct pl_frame_interp_params {
     // shaprness and accuracy, at the cost of performance.
     bool bicubic;
 
+    // Duplicate-frame / anime cadence collapsing threshold, in [0.0, 0.1].
+    // When > 0.0, consecutive near-duplicate frames (up to 3 identical frames,
+    // such as 2s/3s anime cadence) are collapsed into one continuous span with
+    // remapped timestamps instead of alternating freezes and speed-up jumps.
+    // 0.0 disables duplicate collapsing.
+    float dedup_threshold;
+
+    // Motion-boundary and static-overlay (hardsubs, logos, HUD) protection
+    // strength, in [0.0, 1.0]. Locks crisp stationary textured structures to
+    // zero motion and tightens photometric consistency along motion boundaries.
+    // 0.0 disables protection.
+    float edge_protect;
+
     // --- PL_FRAME_INTERP_VISUALIZE only
 
     // What to visualize.
@@ -249,10 +272,12 @@ struct pl_frame_interp_params {
 };
 
 #define PL_FRAME_INTERP_DEFAULTS                                               \
-    .algo       = PL_FRAME_INTERP_GATHER,                                      \
-    .motion     = {PL_MOTION_ESTIMATE_DEFAULTS},                               \
-    .strength   = 0.0f,                                                        \
-    .trace_steps = 3,
+    .algo            = PL_FRAME_INTERP_GATHER,                                 \
+    .motion          = {PL_MOTION_ESTIMATE_DEFAULTS},                          \
+    .strength        = 0.0f,                                                   \
+    .trace_steps     = 3,                                                      \
+    .dedup_threshold = 0.0f,                                                   \
+    .edge_protect    = 0.0f,
 
 #define pl_frame_interp_params(...)                                            \
     (&(struct pl_frame_interp_params) {PL_FRAME_INTERP_DEFAULTS __VA_ARGS__})

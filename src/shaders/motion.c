@@ -132,6 +132,13 @@ struct sh_motion_obj {
 
     // LUTs for the motion search candidate ordering
     pl_shader_obj cand_lut[2];
+
+    // Scratch space for PL_FRAME_INTERP_SPLAT
+    pl_tex splat_accum[3]; // r32i: sum_vx, sum_vy, sum_w
+    pl_tex splat_flow;     // rgba16f: (mv_x, mv_y, coverage, confidence)
+    uint64_t splat_sig_prev, splat_sig_next;
+    float splat_t;
+    bool splat_valid;
 };
 
 // Binds `tex` for use with `texelFetch`.
@@ -164,6 +171,32 @@ static ident_t bind_img(pl_shader sh, const char *name, pl_tex tex)
             .name   = name,
             .type   = PL_DESC_STORAGE_IMG,
             .access = PL_DESC_ACCESS_WRITEONLY,
+        },
+        .binding.object = tex,
+    });
+}
+
+// Binds `tex` as a read-write storage image (e.g., for integer atomics).
+static ident_t bind_img_rw(pl_shader sh, const char *name, pl_tex tex)
+{
+    return sh_desc(sh, (struct pl_shader_desc) {
+        .desc = {
+            .name   = name,
+            .type   = PL_DESC_STORAGE_IMG,
+            .access = PL_DESC_ACCESS_READWRITE,
+        },
+        .binding.object = tex,
+    });
+}
+
+// Binds `tex` as a read-only storage image.
+static ident_t bind_img_ro(pl_shader sh, const char *name, pl_tex tex)
+{
+    return sh_desc(sh, (struct pl_shader_desc) {
+        .desc = {
+            .name   = name,
+            .type   = PL_DESC_STORAGE_IMG,
+            .access = PL_DESC_ACCESS_READONLY,
         },
         .binding.object = tex,
     });
@@ -568,6 +601,9 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
     pl_buf_destroy(gpu, &obj->confidence);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
+    for (int i = 0; i < PL_ARRAY_SIZE(obj->splat_accum); i++)
+        pl_tex_destroy(gpu, &obj->splat_accum[i]);
+    pl_tex_destroy(gpu, &obj->splat_flow);
     memset(obj, 0, sizeof(*obj));
 }
 
@@ -580,6 +616,7 @@ static void invalidate_temporal(pl_gpu gpu, struct sh_motion_obj *obj,
 
     obj->sig_prev = obj->sig_next = 0;
     obj->valid = false;
+    obj->splat_valid = false;
 }
 
 static int scaled_size(int size, float scale)
@@ -2567,6 +2604,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     // for the next frame `b`.
     PL_SWAP(obj->dir[FWD].input, obj->dir[BWD].input);
     obj->valid = true;
+    obj->splat_valid = false;
 
     return true;
 
@@ -2882,6 +2920,99 @@ static bool frame_interp_quality(pl_shader sh,
     return true;
 }
 
+// Emits `gather_sample` and `gather_similar` helpers shared by GATHER and SPLAT.
+static void emit_gather_helpers(pl_shader sh, const struct interp_frames *fr,
+                                ident_t fwd, ident_t bwd, bool has_edge_protect,
+                                ident_t *out_sample, ident_t *out_similar)
+{
+    ident_t sample_fn  = *out_sample  = sh_fresh(sh, "gather_sample");
+    ident_t similar_fn = *out_similar = sh_fresh(sh, "gather_similar");
+
+    // clang-format off
+#pragma GLSLH /* emit_gather_helpers */                                         \
+    vec4 $sample_fn(vec2 pos_a, vec2 pos_b, vec2 mv, float t, bool sharp,       \
+                    float boundary, out float quality, out float consistency)   \
+    {                                                                           \
+        vec2 pa = pos_a - t * mv * ${fr->pt[0]};                                \
+        vec2 pb = pos_b + (1.0 - t) * mv * ${fr->pt[1]};                        \
+        bool in_a = pa == clamp(pa, 0.0, 1.0);                                  \
+        bool in_b = pb == clamp(pb, 0.0, 1.0);                                  \
+        float tol = ${const float: MOTION_GATHER_TOLERANCE}                     \
+                  + ${const float: MOTION_GATHER_TOLERANCE_REL} * length(mv);   \
+        vec4 fa = $fwd(pa);                                                     \
+        vec4 fb = $bwd(pb);                                                     \
+        float sa = in_a ? exp(-length(fa.xy - mv) / tol) : 0.0;                 \
+        float sb = in_b ? exp(-length(fb.xy + mv) / tol) : 0.0;                 \
+        consistency = max(sa, sb);                                              \
+        quality     = min(in_a ? fa.z : 1.0, in_b ? fb.z : 1.0);                \
+        if (!in_a && !in_b)                                                     \
+            quality = 0.0;                                                      \
+                                                                                \
+        float agree;                                                            \
+        vec4 color = ${fr->mix}(pa, pb, t, sa + 1e-3, sb + 1e-3, sharp, agree); \
+        @if (has_edge_protect) {                                                \
+            /* Tighten photometric agreement along strong motion boundaries */  \
+            agree = pow(max(agree, 1e-6), 1.0 + 3.0 * boundary);                \
+        @}                                                                      \
+        consistency *= 1.0 - sa * sb * (1.0 - agree);                           \
+        return color;                                                           \
+    }                                                                           \
+                                                                                \
+    bool $similar_fn(vec2 a, vec2 b)                                            \
+    {                                                                           \
+        vec2 tol = vec2(${const float: MOTION_GATHER_DUPLICATE_PX});            \
+        return all(lessThanEqual(abs(a - b), tol));                             \
+    }
+    // clang-format on
+}
+
+// Emits static-structure / hardsub / logo protection on `color` inside an
+// active interpolation shader block defining `color`, `pos_a`, `pos_b`,
+// `pt_a`, `pt_b`, and `t`.
+static void emit_static_protect(pl_shader sh, const struct interp_frames *fr,
+                                float edge_protect)
+{
+    if (!(edge_protect > 0.0f))
+        return;
+
+    ident_t texa  = fr->tex[0],  texb  = fr->tex[1];
+    ident_t conva = fr->conv[0], convb = fr->conv[1];
+
+    // clang-format off
+#pragma GLSL /* emit_static_protect */                                          \
+    {                                                                           \
+        float ep = ${dynamic float: edge_protect};                              \
+        vec4 ca0 = $conva(textureLod($texa, pos_a, 0.0));                       \
+        vec4 cb0 = $convb(textureLod($texb, pos_b, 0.0));                       \
+        vec3 pa0 = sqrt(max(ca0.rgb, 0.0));                                     \
+        vec3 pb0 = sqrt(max(cb0.rgb, 0.0));                                     \
+        float static_err = length(pa0 - pb0);                                   \
+        float grad_a = 0.0, grad_b = 0.0;                                       \
+        vec2 offs[4] = vec2[4](                                                 \
+            vec2(-1.5, 0.0), vec2(1.5, 0.0),                                    \
+            vec2(0.0, -1.5), vec2(0.0, 1.5)                                     \
+        );                                                                      \
+        for (int n = 0; n < 4; n++) {                                           \
+            vec3 pan = sqrt(max($conva(textureLod(                              \
+                $texa, pos_a + offs[n] * pt_a, 0.0)).rgb, 0.0));                \
+            vec3 pbn = sqrt(max($convb(textureLod(                              \
+                $texb, pos_b + offs[n] * pt_b, 0.0)).rgb, 0.0));                \
+            static_err += length(pan - pbn);                                    \
+            grad_a = max(grad_a, length(pan - pa0));                            \
+            grad_b = max(grad_b, length(pbn - pb0));                            \
+        }                                                                       \
+        static_err *= 0.2;                                                      \
+        float detail = min(grad_a, grad_b);                                     \
+        float tex_mask = smoothstep(0.06, 0.16, detail);                        \
+        float stationary = 1.0 - smoothstep(                                    \
+            0.015, 0.06 + 0.04 * (1.0 - ep),                                    \
+            static_err / max(detail, 0.1));                                     \
+        float static_lock = ep * tex_mask * stationary;                         \
+        color = mix(color, mix(ca0, cb0, t), static_lock);                      \
+    }
+    // clang-format on
+}
+
 // Gathers every pixel from both frames along a handful of vectors
 static bool frame_interp_gather(pl_shader sh,
                                 const struct pl_frame_interp_input *input,
@@ -2909,49 +3040,34 @@ static bool frame_interp_gather(pl_shader sh,
     if (!quality)
         return false;
 
+    const float edge_protect = PL_CLAMP(params->edge_protect, 0.0f, 1.0f);
+    const bool has_edge_protect = edge_protect > 0.0f;
+
+    ident_t gather_sample, gather_similar;
+    emit_gather_helpers(sh, &fr, fwd, bwd, has_edge_protect,
+                        &gather_sample, &gather_similar);
+
     sh_describe(sh, "frame interpolation (gather)");
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
     const int trace_steps = PL_MAX(params->trace_steps, 0);
     const int num_mv = trace_steps > 0 ? 4 : 2;
 
     // clang-format off
-#pragma GLSLH /* frame_interp_gather */                                         \
-    vec4 gather_sample(vec2 pos_a, vec2 pos_b, vec2 mv, float t, bool sharp,    \
-                       out float quality, out float consistency)                \
-    {                                                                           \
-        vec2 pa = pos_a - t * mv * ${fr.pt[0]};                                 \
-        vec2 pb = pos_b + (1.0 - t) * mv * ${fr.pt[1]};                         \
-        bool in_a = pa == clamp(pa, 0.0, 1.0);                                  \
-        bool in_b = pb == clamp(pb, 0.0, 1.0);                                  \
-        float tol = ${const float: MOTION_GATHER_TOLERANCE}                     \
-                  + ${const float: MOTION_GATHER_TOLERANCE_REL} * length(mv);   \
-        vec4 fa = $fwd(pa);                                                     \
-        vec4 fb = $bwd(pb);                                                     \
-        float sa = in_a ? exp(-length(fa.xy - mv) / tol) : 0.0;                 \
-        float sb = in_b ? exp(-length(fb.xy + mv) / tol) : 0.0;                 \
-        consistency = max(sa, sb);                                              \
-        quality     = min(in_a ? fa.z : 1.0, in_b ? fb.z : 1.0);                \
-        if (!in_a && !in_b)                                                     \
-            quality = 0.0;                                                      \
-                                                                                \
-        float agree;                                                            \
-        vec4 color = ${fr.mix}(pa, pb, t, sa + 1e-3, sb + 1e-3, sharp, agree);  \
-        consistency *= 1.0 - sa * sb * (1.0 - agree);                           \
-        return color;                                                           \
-    }                                                                           \
-                                                                                \
-    bool gather_similar(vec2 a, vec2 b)                                         \
-    {                                                                           \
-        vec2 tol = vec2(${const float: MOTION_GATHER_DUPLICATE_PX});            \
-        return all(lessThanEqual(abs(a - b), tol));                             \
-    }
-
 #pragma GLSL /* frame_interp_gather */                                          \
     vec4 color;                                                                 \
     {                                                                           \
     float t = ${dynamic float: t};                                              \
     vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
     vec2 pt_a  = ${fr.pt[0]},  pt_b  = ${fr.pt[1]};                             \
+    float boundary = 0.0;                                                       \
+    @if (has_edge_protect) {                                                    \
+        vec2 f_l = $fwd(pos_a - vec2(pt_a.x, 0.0)).xy;                          \
+        vec2 f_r = $fwd(pos_a + vec2(pt_a.x, 0.0)).xy;                          \
+        vec2 f_u = $fwd(pos_a - vec2(0.0, pt_a.y)).xy;                          \
+        vec2 f_d = $fwd(pos_a + vec2(0.0, pt_a.y)).xy;                          \
+        float fgrad = max(length(f_r - f_l), length(f_d - f_u));                \
+        boundary = smoothstep(1.5, 6.0, fgrad) * ${dynamic float: edge_protect};\
+    @}                                                                          \
                                                                                 \
     const int num_mv = ${const int: num_mv};                                    \
     vec2 v, mv[num_mv];                                                         \
@@ -2980,7 +3096,7 @@ static bool frame_interp_gather(pl_shader sh,
         mv_w[@k] = 1.0;                                                         \
         /* Skip near-duplicate vectors */                                       \
         @for (j < @k) {                                                         \
-            if (mv_w[@k] > 0.0 && mv_w[@j] > 0.0 && gather_similar(v, mv[@j])) {\
+            if (mv_w[@k] > 0.0 && mv_w[@j] > 0.0 && $gather_similar(v, mv[@j])) {\
                 mv_w[@j] += 1.0;                                                \
                 mv_w[@k] = 0.0;                                                 \
             }                                                                   \
@@ -3001,7 +3117,8 @@ static bool frame_interp_gather(pl_shader sh,
         /* Weighted by quality, consistency, or both */                         \
         float qual, cons;                                                       \
         /* Only the main vector is worth sharpening */                          \
-        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, k == 0, qual, cons);  \
+        vec4 col  = $gather_sample(pos_a, pos_b, mv[k], t, k == 0, boundary,    \
+                                   qual, cons);                                 \
         float w   = mv_w[k];                                                    \
         float wq  = w  * (qual + 0.02);                                         \
         float wc  = w  * cons;                                                  \
@@ -3026,10 +3143,511 @@ static bool frame_interp_gather(pl_shader sh,
     vec4 blend = ${fr.mix}(pos_a, pos_b, tw, 1.0, 1.0);                         \
     fallback   = $mix(blend, fallback, consistency);                            \
     color      = $mix(fallback, color, confidence);                             \
-    color      = $mix(blend, color, $quality(pos_a));                           \
-    }
+    color      = $mix(blend, color, $quality(pos_a));
     // clang-format on
 
+    emit_static_protect(sh, &fr, edge_protect);
+
+    GLSL("}\n");
+    return true;
+}
+
+static const struct pl_buffer_var splat_gain_fwd_var = {
+    .var = {
+        .name  = "splat_gain_fwd",
+        .type  = PL_VAR_FLOAT,
+        .dim_v = 1,
+        .dim_m = 1,
+        .dim_a = 1,
+    },
+    .layout = {
+        .offset = 0,
+        .size   = sizeof(float),
+        .stride = sizeof(float),
+    },
+};
+
+static const struct pl_buffer_var splat_gain_bwd_var = {
+    .var = {
+        .name  = "splat_gain_bwd",
+        .type  = PL_VAR_FLOAT,
+        .dim_v = 1,
+        .dim_m = 1,
+        .dim_a = 1,
+    },
+    .layout = {
+        .offset = 0,
+        .size   = sizeof(float),
+        .stride = sizeof(float),
+    },
+};
+
+static bool splat_setup(pl_gpu gpu, struct sh_motion_obj *obj, int sw, int sh)
+{
+    if (obj->splat_flow &&
+        obj->splat_flow->params.w == sw &&
+        obj->splat_flow->params.h == sh &&
+        obj->splat_accum[0] && obj->splat_accum[1] && obj->splat_accum[2])
+    {
+        return true;
+    }
+
+    for (int i = 0; i < PL_ARRAY_SIZE(obj->splat_accum); i++)
+        pl_tex_destroy(gpu, &obj->splat_accum[i]);
+    pl_tex_destroy(gpu, &obj->splat_flow);
+    obj->splat_valid = false;
+
+    pl_fmt accum_fmt = pl_find_fmt(gpu, PL_FMT_SINT, 1, 32, 32,
+                                   PL_FMT_CAP_STORABLE);
+    pl_fmt flow_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
+                                  PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+    if (!accum_fmt || !flow_fmt)
+        return false;
+
+    for (int i = 0; i < PL_ARRAY_SIZE(obj->splat_accum); i++) {
+        obj->splat_accum[i] = pl_tex_create(gpu, pl_tex_params(
+            .w        = sw,
+            .h        = sh,
+            .format   = accum_fmt,
+            .storable = true,
+            .debug_tag = PL_DEBUG_TAG,
+        ));
+        if (!obj->splat_accum[i])
+            goto error;
+    }
+
+    obj->splat_flow = pl_tex_create(gpu, pl_tex_params(
+        .w          = sw,
+        .h          = sh,
+        .format     = flow_fmt,
+        .storable   = true,
+        .sampleable = true,
+        .debug_tag  = PL_DEBUG_TAG,
+    ));
+    if (!obj->splat_flow)
+        goto error;
+
+    return true;
+
+error:
+    for (int i = 0; i < PL_ARRAY_SIZE(obj->splat_accum); i++)
+        pl_tex_destroy(gpu, &obj->splat_accum[i]);
+    pl_tex_destroy(gpu, &obj->splat_flow);
+    return false;
+}
+
+static bool splat_dispatch(const struct pl_frame_interp_input *input,
+                           struct sh_motion_obj *obj, float t)
+{
+    pl_tex fwd_tex = obj->dir[FWD].output;
+    pl_tex bwd_tex = obj->dir[BWD].output;
+    // Note: pl_motion_estimate swapped dir[FWD].input and dir[BWD].input at
+    // the end of estimation so frame `b` is ready as the next call's `a`.
+    pl_tex luma_a = obj->dir[BWD].input.elem[0];
+    pl_tex luma_b = obj->dir[FWD].input.elem[0];
+    if (!fwd_tex || !bwd_tex || !luma_a || !luma_b)
+        return false;
+
+    int sw = fwd_tex->params.w;
+    int sh_h = fwd_tex->params.h;
+    if (sw > 1280 || sh_h > 720) {
+        sw = PL_DIV_UP(sw, 2);
+        sh_h = PL_DIV_UP(sh_h, 2);
+    }
+
+    if (obj->splat_valid &&
+        obj->splat_sig_prev == obj->sig_prev &&
+        obj->splat_sig_next == obj->sig_next &&
+        fabsf(obj->splat_t - t) < 1e-6f &&
+        obj->splat_flow &&
+        obj->splat_flow->params.w == sw &&
+        obj->splat_flow->params.h == sh_h)
+    {
+        return true;
+    }
+
+    if (!splat_setup(input->gpu, obj, sw, sh_h))
+        return false;
+
+    // Pass 1: zero all three r32i accumulator images on the GPU
+    {
+        pl_shader sh = pass_begin(input->dispatch, 8, 8, 0,
+                                  "motion splat clear (%dx%d)", sw, sh_h);
+        if (!sh)
+            return false;
+
+        ident_t acc_vx = bind_img(sh, "acc_vx", obj->splat_accum[0]);
+        ident_t acc_vy = bind_img(sh, "acc_vy", obj->splat_accum[1]);
+        ident_t acc_w  = bind_img(sh, "acc_w",  obj->splat_accum[2]);
+
+        // clang-format off
+#pragma GLSL /* splat_clear_pass */                                             \
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);                            \
+        if (pos.x < ${dynamic int: sw} && pos.y < ${dynamic int: sh_h}) {       \
+            imageStore($acc_vx, pos, ivec4(0));                                 \
+            imageStore($acc_vy, pos, ivec4(0));                                 \
+            imageStore($acc_w,  pos, ivec4(0));                                 \
+        }
+        // clang-format on
+
+        if (!pl_dispatch_compute(input->dispatch, pl_dispatch_compute_params(
+                .shader = &sh,
+                .width  = sw,
+                .height = sh_h,
+            )))
+        {
+            return false;
+        }
+    }
+
+    // Pass 2: bidirectional Softmax forward splatting into fixed-point r32i
+    {
+        pl_shader sh = pass_begin(input->dispatch, 8, 8, 0,
+                                  "motion splat scatter (%dx%d)", sw, sh_h);
+        if (!sh)
+            return false;
+
+        ident_t fwd = bind_tex_linear(sh, "fwd", fwd_tex, NULL, NULL);
+        ident_t bwd = bind_tex_linear(sh, "bwd", bwd_tex, NULL, NULL);
+        ident_t la  = bind_tex_linear(sh, "luma_a", luma_a, NULL, NULL);
+        ident_t lb  = bind_tex_linear(sh, "luma_b", luma_b, NULL, NULL);
+        if (!fwd || !bwd || !la || !lb) {
+            pl_dispatch_abort(input->dispatch, &sh);
+            return false;
+        }
+
+        const bool has_gain_fwd = obj->dir[FWD].gain != NULL;
+        const bool has_gain_bwd = obj->dir[BWD].gain != NULL;
+        if (has_gain_fwd) {
+            bind_buf(sh, "gain_fwd_buf", obj->dir[FWD].gain,
+                     PL_DESC_ACCESS_READONLY, &splat_gain_fwd_var, 1);
+        }
+        if (has_gain_bwd) {
+            bind_buf(sh, "gain_bwd_buf", obj->dir[BWD].gain,
+                     PL_DESC_ACCESS_READONLY, &splat_gain_bwd_var, 1);
+        }
+
+        ident_t acc_vx = bind_img_rw(sh, "acc_vx", obj->splat_accum[0]);
+        ident_t acc_vy = bind_img_rw(sh, "acc_vy", obj->splat_accum[1]);
+        ident_t acc_w  = bind_img_rw(sh, "acc_w",  obj->splat_accum[2]);
+
+        const float inv_fw = 1.0f / obj->frame_w;
+        const float inv_fh = 1.0f / obj->frame_h;
+        const float to_gx  = (float) sw * inv_fw;
+        const float to_gy  = (float) sh_h * inv_fh;
+
+        // clang-format off
+#pragma GLSLH /* splat_scatter_pass */                                          \
+        void splat_bilinear(ivec2 grid, vec2 dst, vec2 mv, float imp)           \
+        {                                                                       \
+            vec2 f = floor(dst);                                                \
+            vec2 w = dst - f;                                                   \
+            ivec2 base = ivec2(f);                                              \
+            /* Quantized 1/4-px motion in [-256, 256] (|qmv| <= 1024).          \
+             * Multiplying qmv by the exact integer weight `wi` guarantees      \
+             * numerator/denominator weight parity; capping acc_w at 524288     \
+             * keeps |acc_vx|, |acc_vy| <= ~5.4e8 << INT32_MAX (2.14e9). */     \
+            ivec2 qmv = ivec2(round(clamp(mv, vec2(-256.0), vec2(256.0)) * 4.0));\
+            float ws[4] = float[4](                                             \
+                (1.0 - w.x) * (1.0 - w.y),                                      \
+                w.x * (1.0 - w.y),                                              \
+                (1.0 - w.x) * w.y,                                              \
+                w.x * w.y                                                       \
+            );                                                                  \
+            ivec2 offs[4] = ivec2[4](                                           \
+                ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1)              \
+            );                                                                  \
+            for (int i = 0; i < 4; i++) {                                       \
+                ivec2 c = base + offs[i];                                       \
+                if (c.x < 0 || c.y < 0 || c.x >= grid.x || c.y >= grid.y)       \
+                    continue;                                                   \
+                int wi = int(round(imp * ws[i] * 8.0));                         \
+                if (wi <= 0)                                                    \
+                    continue;                                                   \
+                /* Atomically reserve weight via CAS so acc_w is strictly       \
+                 * bounded below 524288 + max_wi (|acc_vx| <= 5.4e8 << INT32_MAX) \
+                 * and acc_vx/acc_vy add only reserved weight. */               \
+                int prev_w = imageAtomicAdd($acc_w, c, 0);                      \
+                bool reserved = false;                                          \
+                for (int tries = 0; tries < 8; tries++) {                       \
+                    if (prev_w >= 524288)                                       \
+                        break;                                                  \
+                    int cur_w = imageAtomicCompSwap($acc_w, c, prev_w,          \
+                                                    prev_w + wi);               \
+                    if (cur_w == prev_w) {                                      \
+                        reserved = true;                                        \
+                        break;                                                  \
+                    }                                                           \
+                    prev_w = cur_w;                                             \
+                }                                                               \
+                if (!reserved)                                                  \
+                    continue;                                                   \
+                imageAtomicAdd($acc_vx, c, qmv.x * wi);                         \
+                imageAtomicAdd($acc_vy, c, qmv.y * wi);                         \
+            }                                                                   \
+        }
+
+#pragma GLSL /* splat_scatter_pass */                                           \
+        ivec2 grid = ivec2(${dynamic int: sw}, ${dynamic int: sh_h});           \
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);                            \
+        if (all(lessThan(pos, grid))) {                                         \
+            float t = ${dynamic float: t};                                      \
+            vec2 inv_frame = vec2(${dynamic float: inv_fw},                     \
+                                  ${dynamic float: inv_fh});                    \
+            vec2 to_grid   = vec2(${dynamic float: to_gx},                      \
+                                  ${dynamic float: to_gy});                     \
+            vec2 uv = (vec2(pos) + 0.5) / vec2(grid);                           \
+            @if (has_gain_fwd) {                                                \
+                float gf = splat_gain_fwd;                                      \
+            @} else {                                                           \
+                float gf = 1.0;                                                 \
+            @}                                                                  \
+            @if (has_gain_bwd) {                                                \
+                float gb = splat_gain_bwd;                                      \
+            @} else {                                                           \
+                float gb = 1.0;                                                 \
+            @}                                                                  \
+                                                                                \
+            /* Forward splat from frame A (time 0 -> t) */                      \
+            vec4 fa = textureLod($fwd, uv, 0.0);                                \
+            vec2 v_a = fa.xy;                                                   \
+            vec2 uv_b = uv + v_a * inv_frame;                                   \
+            bool in_b = all(greaterThanEqual(uv_b, vec2(0.0))) &&               \
+                        all(lessThanEqual(uv_b, vec2(1.0)));                    \
+            float la0 = textureLod($la, uv, 0.0).r;                             \
+            float lb1 = textureLod($lb, clamp(uv_b, 0.0, 1.0), 0.0).r * gf;     \
+            float err_a = in_b ? abs(la0 - lb1) : 0.25;                         \
+            float z_a = -12.0 * err_a + 3.0 * fa.z                              \
+                      + 0.25 * log(1.0 + length(v_a));                          \
+            float imp_a = (1.0 - t + 0.05) * exp(clamp(z_a, -3.0, 2.5));        \
+            vec2 dst_a = vec2(pos) + t * v_a * to_grid;                         \
+            splat_bilinear(grid, dst_a, v_a, imp_a);                            \
+                                                                                \
+            /* Backward splat from frame B (time 1 -> t) */                     \
+            vec4 fb = textureLod($bwd, uv, 0.0);                                \
+            vec2 u_b = fb.xy;                                                   \
+            vec2 uv_a = uv + u_b * inv_frame;                                   \
+            bool in_a = all(greaterThanEqual(uv_a, vec2(0.0))) &&               \
+                        all(lessThanEqual(uv_a, vec2(1.0)));                    \
+            float lb0 = textureLod($lb, uv, 0.0).r;                             \
+            float la1 = textureLod($la, clamp(uv_a, 0.0, 1.0), 0.0).r * gb;     \
+            float err_b = in_a ? abs(lb0 - la1) : 0.25;                         \
+            float z_b = -12.0 * err_b + 3.0 * fb.z                              \
+                      + 0.25 * log(1.0 + length(u_b));                          \
+            float imp_b = (t + 0.05) * exp(clamp(z_b, -3.0, 2.5));              \
+            vec2 dst_b = vec2(pos) + (1.0 - t) * u_b * to_grid;                 \
+            splat_bilinear(grid, dst_b, -u_b, imp_b);                           \
+        }
+        // clang-format on
+
+        if (!pl_dispatch_compute(input->dispatch, pl_dispatch_compute_params(
+                .shader = &sh,
+                .width  = sw,
+                .height = sh_h,
+            )))
+        {
+            return false;
+        }
+    }
+
+    // Pass 3: normalize fixed-point splat accumulators with 3x3 micro-hole fill
+    {
+        pl_shader sh = pass_begin(input->dispatch, 8, 8, 0,
+                                  "motion splat resolve (%dx%d)", sw, sh_h);
+        if (!sh)
+            return false;
+
+        ident_t acc_vx = bind_img_ro(sh, "acc_vx", obj->splat_accum[0]);
+        ident_t acc_vy = bind_img_ro(sh, "acc_vy", obj->splat_accum[1]);
+        ident_t acc_w  = bind_img_ro(sh, "acc_w",  obj->splat_accum[2]);
+        ident_t out    = bind_img(sh, "splat_out", obj->splat_flow);
+
+        // clang-format off
+#pragma GLSL /* splat_resolve_pass */                                           \
+        ivec2 grid = ivec2(${dynamic int: sw}, ${dynamic int: sh_h});           \
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);                            \
+        if (all(lessThan(pos, grid))) {                                         \
+            int wi = imageLoad($acc_w, pos).r;                                  \
+            if (wi >= 2) {                                                      \
+                float inv = 1.0 / (4.0 * float(wi));                            \
+                vec2 mv = vec2(float(imageLoad($acc_vx, pos).r),                \
+                               float(imageLoad($acc_vy, pos).r)) * inv;         \
+                float cov = smoothstep(0.0, 0.35, float(wi) * (1.0 / 8.0));     \
+                imageStore($out, pos, vec4(mv, cov, 1.0));                      \
+            } else {                                                            \
+                float svx = 0.0, svy = 0.0, swf = 0.0;                          \
+                for (int dy = -1; dy <= 1; dy++) {                              \
+                    for (int dx = -1; dx <= 1; dx++) {                          \
+                        if (dx == 0 && dy == 0)                                 \
+                            continue;                                           \
+                        ivec2 np = clamp(pos + ivec2(dx, dy), ivec2(0), grid - 1);\
+                        int nw = imageLoad($acc_w, np).r;                       \
+                        if (nw > 0) {                                           \
+                            svx += float(imageLoad($acc_vx, np).r);             \
+                            svy += float(imageLoad($acc_vy, np).r);             \
+                            swf += float(nw);                                   \
+                        }                                                       \
+                    }                                                           \
+                }                                                               \
+                if (swf >= 4.0) {                                               \
+                    vec2 mv = vec2(svx, svy) / (4.0 * swf);                     \
+                    float cov = 0.5 * smoothstep(0.0, 0.5, swf * (1.0 / 8.0));  \
+                    imageStore($out, pos, vec4(mv, cov, 0.5));                  \
+                } else {                                                        \
+                    imageStore($out, pos, vec4(0.0));                           \
+                }                                                               \
+            }                                                                   \
+        }
+        // clang-format on
+
+        if (!pl_dispatch_compute(input->dispatch, pl_dispatch_compute_params(
+                .shader = &sh,
+                .width  = sw,
+                .height = sh_h,
+            )))
+        {
+            return false;
+        }
+    }
+
+    obj->splat_sig_prev = obj->sig_prev;
+    obj->splat_sig_next = obj->sig_next;
+    obj->splat_t = t;
+    obj->splat_valid = true;
+    return true;
+}
+
+// Synthesizes the intermediate frame using Softmax-splatted intermediate flow
+// as the primary candidate, falling back seamlessly to bidirectional gather
+// in disoccluded holes.
+static bool frame_interp_splat(pl_shader sh,
+                               const struct pl_frame_interp_input *input,
+                               const struct pl_color_space *out_color,
+                               const struct pl_frame_interp_params *params)
+{
+    const pl_shader_obj state = *input->state;
+    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
+                                              struct sh_motion_obj);
+    const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
+    if (!obj || !splat_dispatch(input, obj, t)) {
+        PL_WARN(sh, "pl_shader_frame_interp: splat unavailable, falling back "
+                    "to gather!");
+        return frame_interp_gather(sh, input, out_color, params);
+    }
+
+    const struct pl_tex_params *tpars = &input->a.tex->params;
+    if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
+        return false;
+
+    struct interp_frames fr;
+    if (!bind_frames(sh, input, out_color, params->bicubic, &fr))
+        return false;
+
+    ident_t fwd = sh_motion_flow(sh, state, PL_MOTION_FORWARD,  tpars->w, tpars->h);
+    ident_t bwd = sh_motion_flow(sh, state, PL_MOTION_BACKWARD, tpars->w, tpars->h);
+    float sx, sy;
+    if (!fwd || !bwd || !pl_motion_scale(state, tpars->w, tpars->h, &sx, &sy)) {
+        PL_ERR(sh, "pl_shader_frame_interp: no flow fields available!");
+        return false;
+    }
+
+    ident_t splat_tex = bind_tex_linear(sh, "splat_flow", obj->splat_flow,
+                                        NULL, NULL);
+    ident_t mix = interp_mix(sh, params->strength);
+    ident_t quality = interp_quality(sh, input);
+    if (!splat_tex || !quality)
+        return false;
+
+    const float edge_protect = PL_CLAMP(params->edge_protect, 0.0f, 1.0f);
+    const bool has_edge_protect = edge_protect > 0.0f;
+
+    ident_t gather_sample, gather_similar;
+    emit_gather_helpers(sh, &fr, fwd, bwd, has_edge_protect,
+                        &gather_sample, &gather_similar);
+
+    sh_describe(sh, "frame interpolation (splat)");
+
+    // clang-format off
+#pragma GLSL /* frame_interp_splat */                                           \
+    vec4 color;                                                                 \
+    {                                                                           \
+    float t = ${dynamic float: t};                                              \
+    vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
+    vec2 pt_a  = ${fr.pt[0]},  pt_b  = ${fr.pt[1]};                             \
+    vec2 splat_scale = vec2(${dynamic float: sx}, ${dynamic float: sy});        \
+    vec4 sp = textureLod($splat_tex, pos_a, 0.0);                               \
+    vec2 mv_splat = sp.xy * splat_scale;                                        \
+    float splat_cov = clamp(sp.z, 0.0, 1.0);                                    \
+                                                                                \
+    float boundary = 0.0;                                                       \
+    @if (has_edge_protect) {                                                    \
+        vec2 f_l = $fwd(pos_a - vec2(pt_a.x, 0.0)).xy;                          \
+        vec2 f_r = $fwd(pos_a + vec2(pt_a.x, 0.0)).xy;                          \
+        vec2 f_u = $fwd(pos_a - vec2(0.0, pt_a.y)).xy;                          \
+        vec2 f_d = $fwd(pos_a + vec2(0.0, pt_a.y)).xy;                          \
+        float fgrad = max(length(f_r - f_l), length(f_d - f_u));                \
+        boundary = smoothstep(1.5, 6.0, fgrad) * ${dynamic float: edge_protect};\
+    @}                                                                          \
+                                                                                \
+    /* Candidates: splatted intermediate flow (primary) + local gather fallbacks */ \
+    vec2 mv[3];                                                                 \
+    float mv_w[3];                                                              \
+    mv[0] = mv_splat;                                                           \
+    mv_w[0] = splat_cov > 0.02 ? (2.0 * splat_cov) : 0.0;                       \
+    mv[1] = $fwd(pos_a).xy;                                                     \
+    mv_w[1] = 1.0 - 0.5 * splat_cov;                                            \
+    mv[2] = -$bwd(pos_a).xy;                                                    \
+    mv_w[2] = 1.0 - 0.5 * splat_cov;                                            \
+                                                                                \
+    /* Merge near-duplicate candidates */                                       \
+    for (int k = 1; k < 3; k++) {                                               \
+        for (int j = 0; j < k; j++) {                                           \
+            if (mv_w[k] > 0.0 && mv_w[j] > 0.0 && $gather_similar(mv[k], mv[j])) {\
+                mv_w[j] += mv_w[k];                                             \
+                mv_w[k] = 0.0;                                                  \
+            }                                                                   \
+        }                                                                       \
+    }                                                                           \
+                                                                                \
+    color = vec4(0.0);                                                          \
+    vec4 fallback = vec4(0.0);                                                  \
+    float consistency = 0.0;                                                    \
+    float confidence  = 0.0;                                                    \
+    float color_num = 0.0, fallback_num = 0.0, confidence_num = 0.0;            \
+                                                                                \
+    for (int k = 0; k < 3; k++) {                                               \
+        if (mv_w[k] <= 0.0)                                                     \
+            continue;                                                           \
+        float qual, cons;                                                       \
+        vec4 col = $gather_sample(pos_a, pos_b, mv[k], t, k == 0, boundary,     \
+                                  qual, cons);                                  \
+        float w   = mv_w[k];                                                    \
+        float wq  = w  * (qual + 0.02);                                         \
+        float wc  = w  * cons;                                                  \
+        float wqc = wq * cons;                                                  \
+        color           += wqc * col;                                           \
+        color_num       += wqc;                                                 \
+        confidence      += wqc;                                                 \
+        confidence_num  += wq;                                                  \
+        fallback        += wc * col;                                            \
+        fallback_num    += wc;                                                  \
+        consistency      = max(consistency, cons);                              \
+    }                                                                           \
+                                                                                \
+    color       /= max(color_num,    1e-6);                                     \
+    fallback    /= max(fallback_num, 1e-6);                                     \
+    confidence  /= max(confidence_num, 1e-6);                                   \
+                                                                                \
+    float tw   = smoothstep(0.0, 1.0, t);                                       \
+    vec4 blend = ${fr.mix}(pos_a, pos_b, tw, 1.0, 1.0);                         \
+    fallback   = $mix(blend, fallback, consistency);                            \
+    color      = $mix(fallback, color, confidence);                             \
+    color      = $mix(blend, color, $quality(pos_a));
+    // clang-format on
+
+    emit_static_protect(sh, &fr, edge_protect);
+
+    GLSL("}\n");
     return true;
 }
 
@@ -3044,6 +3662,7 @@ bool pl_shader_frame_interp(pl_shader sh,
     enum pl_motion_direction me_dir;
     switch (params->algo) {
     case PL_FRAME_INTERP_GATHER:
+    case PL_FRAME_INTERP_SPLAT:
         me_dir = PL_MOTION_BOTH;
         break;
     case PL_FRAME_INTERP_VISUALIZE:
@@ -3089,6 +3708,9 @@ bool pl_shader_frame_interp(pl_shader sh,
     switch (params->algo) {
     case PL_FRAME_INTERP_GATHER:
         ok = frame_interp_gather(sh, input, &out_color, params);
+        break;
+    case PL_FRAME_INTERP_SPLAT:
+        ok = frame_interp_splat(sh, input, &out_color, params);
         break;
     case PL_FRAME_INTERP_VISUALIZE:
         switch (params->visualize) {
