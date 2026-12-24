@@ -57,6 +57,9 @@ struct vk_cmd {
     // "Callbacks" to fire once a command completes. These are used for
     // multiple purposes, ranging from resource deallocation to fencing.
     PL_ARRAY(struct vk_callback) callbacks;
+    // Number of threads currently waiting for this command to complete.
+    // Protected by vk->lock. A command is not reused while this is nonzero.
+    int waiters;
 };
 
 // Associate a callback with the completion of the current command. This
@@ -101,6 +104,7 @@ struct vk_sync_scope vk_sem_barrier(struct vk_cmd *cmd, struct vk_sem *sem,
 struct vk_cmdpool {
     struct vk_ctx *vk;
     VkQueueFamilyProperties props;
+    VkDeviceQueueCreateFlags flags;
     int qf; // queue family index
     VkCommandPool pool;
     pl_vulkan_sem *sync;
@@ -115,7 +119,8 @@ struct vk_cmdpool {
 // Set up a vk_cmdpool corresponding to a queue family. `qnum` may be less than
 // `props.queueCount`, to restrict the number of queues in this queue family.
 struct vk_cmdpool *vk_cmdpool_create(struct vk_ctx *vk, int qf, int qnum,
-                                     VkQueueFamilyProperties props);
+                                     VkQueueFamilyProperties props,
+                                     VkDeviceQueueCreateFlags flags);
 
 void vk_cmdpool_destroy(struct vk_cmdpool *pool);
 

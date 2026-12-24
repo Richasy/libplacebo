@@ -587,8 +587,19 @@ static inline bool av1_grain_data_eq(const struct pl_film_grain_data *da,
 static void fill_grain_lut(void *data, const struct sh_lut_params *params)
 {
     struct grain_obj_av1 *obj = params->priv;
-    size_t entries = params->width * params->height * params->comps;
-    memcpy(data, obj->grain, entries * sizeof(float));
+    const int comps = params->comps;
+    size_t entries = params->width * params->height;
+    float *out = data;
+
+    if (params->comps == 1) { /* common case */
+        memcpy(out, obj->grain, entries * sizeof(float));
+    } else {
+        for (int c = 0; c < comps; c++) {
+            const float *grain = &obj->grain[c][0][0];
+            for (size_t i = 0; i < entries; i++)
+                out[i * comps + c] = grain[i];
+        }
+    }
 }
 
 bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
@@ -827,10 +838,13 @@ bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
              "uvec2 local_id  = gl_LocalInvocationID.xy;  \n"
              "uvec2 global_id = gl_GlobalInvocationID.xy; \n");
     } else {
-        GLSL("uvec2 global_id = uvec2(gl_FragCoord);                  \n"
+        ident_t coords = sh_attr_vec2(sh, "grain_pixel_coord", &(pl_rect2df) {
+            .x0 = 0, .y0 = 0, .x1 = tex_w, .y1 = tex_h,
+        });
+        GLSL("uvec2 global_id = uvec2("$");                            \n"
              "uvec2 block_id  = global_id / uvec2(%d, %d);            \n"
              "uvec2 local_id  = global_id - uvec2(%d, %d) * block_id; \n",
-             bw, bh, bw, bh);
+             coords, bw, bh, bw, bh);
     }
 
     // Load the data vector which holds the offsets
@@ -875,8 +889,7 @@ bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
     });
 
     ident_t tex_scale = SH_FLOAT(scale.texture_scale);
-    GLSL("color = vec4("$") * texelFetch("$", ivec2(global_id), 0); \n",
-         tex_scale, tex);
+#pragma GLSL color = vec4($tex_scale) * ${texFetch: tex}(ivec2(global_id));
 
     // If we need access to the external luma plane, load it now
     if (tex_is_cb || tex_is_cr) {
@@ -900,12 +913,10 @@ bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
                 },
             });
 
-            GLSL("pos = global_id * uvec2(%du, %du);                    \n"
-                 "averageLuma = texelFetch("$", ivec2(pos), 0)["$"];    \n"
-                 "averageLuma *= "$";                                   \n",
-                 1 << sub_x, 1 << sub_y,
-                 luma, SH_INT(params->luma_comp),
-                 tex_scale);
+#pragma GLSL                                                                               \
+            pos = global_id * uvec2(${const uint: 1 << sub_x}, ${const uint: 1 << sub_y}); \
+            averageLuma = ${texFetch: luma}(ivec2(pos))[${int: params->luma_comp}];        \
+            averageLuma *= $tex_scale;
         }
     }
 

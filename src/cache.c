@@ -377,14 +377,15 @@ int pl_cache_load_ex(pl_cache cache,
             goto error;
         }
 
-        if (entry.size > SIZE_MAX) {
+        const uint64_t aligned_size = PAD_ALIGN(entry.size);
+        if (aligned_size < entry.size || aligned_size > SIZE_MAX) {
             PL_WARN(p, "Cache object size %"PRIu64" overflows SIZE_MAX.. "
                     "suspect broken file, ignoring rest", entry.size);
             goto error;
         }
 
-        void *buf = pl_alloc(NULL, PAD_ALIGN(entry.size));
-        if (!read(priv, PAD_ALIGN(entry.size), buf)) {
+        void *buf = pl_alloc(NULL, aligned_size);
+        if (!read(priv, aligned_size, buf)) {
             PL_WARN(p, "Cache seems truncated, missing objects.. ignoring rest");
             pl_free(buf);
             goto error;
@@ -483,15 +484,13 @@ void pl_cache_set_file(void *priv, pl_cache_obj obj)
     // Check if file exists
     FILE *fp = fopen(path, "rb");
     if (fp) {
-        pl_free(path);
         fclose(fp);
-        return; // Ignore already existing files; will be validated on next use
+        goto done; // Ignore already existing files; will be validated on next use
     }
 
     fp = fopen(path, "wb");
-    pl_free(path);
     if (!fp)
-        return;
+        goto done;
 
     // Generate a single entry cache file
     const struct cache_header header = {
@@ -511,13 +510,15 @@ void pl_cache_set_file(void *priv, pl_cache_obj obj)
     {
         fclose(fp);
         remove(path);
-        return;
+        goto done;
     }
 
     size_t written = fwrite(obj.data, 1, obj.size, fp);
     fclose(fp);
     if (written != obj.size)
         remove(path);
+done:
+    pl_free(path);
 }
 
 pl_cache_obj pl_cache_get_file(void *priv, uint64_t key)

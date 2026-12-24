@@ -27,7 +27,7 @@
 // Hard-coded size limits, mainly for convenience (to avoid dynamic memory)
 #define SHADER_MAX_HOOKS 16
 #define SHADER_MAX_BINDS 16
-#define MAX_SHEXP_SIZE 32
+#define MAX_SHEXP_SIZE 64
 
 enum shexp_op {
     SHEXP_OP_ADD,
@@ -1153,7 +1153,7 @@ static bool bind_pass_tex(pl_shader sh, pl_str name,
     GLSLH("#define %.*s_raw "$" \n", PL_STR_FMT(name), id);
     GLSLH("#define %.*s_pos "$" \n", PL_STR_FMT(name), pos);
     GLSLH("#define %.*s_map "$"_map \n", PL_STR_FMT(name), pos);
-    GLSLH("#define %.*s_size vec2(textureSize("$", 0)) \n", PL_STR_FMT(name), id);
+    GLSLH("#define %.*s_size vec2("$") \n", PL_STR_FMT(name), sh_tex_size(sh, id));
     GLSLH("#define %.*s_pt "$" \n", PL_STR_FMT(name), pt);
 
     float off[2] = { ptex->rect.x0, ptex->rect.y0 };
@@ -1488,7 +1488,7 @@ static struct pl_hook_res hook_hook(void *priv, const struct pl_hook_params *par
                 goto error;
             }
 
-            GLSLP("#define out_image "$" \n", sh_desc(sh, (struct pl_shader_desc) {
+            GLSLG("#define out_image "$" \n", sh_desc(sh, (struct pl_shader_desc) {
                 .binding.object = fbo,
                 .desc = {
                     .name = "out_image",

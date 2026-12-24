@@ -371,7 +371,7 @@ ident_t sh_desc(pl_shader sh, struct pl_shader_desc sd)
         for (int i = 0; i < sd.num_buffer_vars; i++) {
             struct pl_var *bv = &sd.buffer_vars[i].var;
             const char *name = bv->name;
-            GLSLP("#define %s "$"\n", name, sh_fresh_name(sh, &bv->name));
+            GLSLG("#define %s "$"\n", name, sh_fresh_name(sh, &bv->name));
         }
         break;
 
@@ -427,9 +427,18 @@ ident_t sh_const(pl_shader sh, struct pl_shader_const sc)
     case PL_VAR_UINT:
         GLSLH("const uint "$" = uint(%u); \n", id, *(unsigned int *) sc.data);
         return id;
-    case PL_VAR_FLOAT:
-        GLSLH("const float "$" = float(%f); \n", id, *(float *) sc.data);
+    case PL_VAR_FLOAT: {
+        // The shortest form of an integral value has no decimal point, which
+        // makes it an int literal, and the lexer limits those to 32 bits
+        char buf[32];
+        int len = pl_str_print_double(buf, sizeof(buf) - 2, *(float *) sc.data);
+        if (!memchr(buf, '.', len) && !memchr(buf, 'e', len)) {
+            buf[len++] = '.';
+            buf[len++] = '0';
+        }
+        GLSLH("const float "$" = float(%.*s); \n", id, len, buf);
         return id;
+    }
     case PL_VAR_INVALID:
     case PL_VAR_TYPE_COUNT:
         break;
@@ -570,6 +579,56 @@ ident_t sh_bind(pl_shader sh, pl_tex tex,
     return itex;
 }
 
+// Returns the texture bound to `sh` as `tex`, or NULL if there is none.
+static pl_tex bound_tex(pl_shader sh, ident_t tex)
+{
+    for (int i = 0; i < sh->descs.num; i++) {
+        const struct pl_shader_desc *sd = &sh->descs.elem[i];
+        if (sh_ident_unpack(sd->desc.name) == tex)
+            return sd->binding.object;
+    }
+
+    return NULL;
+}
+
+// Returns the sampler type of the texture, or the input if NULL
+static enum pl_sampler_type tex_sampler_type(pl_shader sh, pl_tex tex)
+{
+    if (tex)
+        return tex->sampler_type;
+
+    pl_assert(sh->input == PL_SHADER_SIG_SAMPLER);
+    return sh->sampler_type;
+}
+
+ident_t sh_tex_size(pl_shader sh, ident_t tex)
+{
+    ident_t size = sh_fresh(sh, "tex_size");
+    pl_tex bound = bound_tex(sh, tex);
+    if (tex_sampler_type(sh, bound) == PL_SAMPLER_RECT) {
+        GLSLH("#define "$" ivec2(1) \n", size);
+    } else if (bound) {
+        // textureSize() costs a sampler access on most GPUs
+        GLSLH("#define "$" ivec2("$", "$") \n", size,
+              sh_var_int(sh, "tex_w", bound->params.w, true),
+              sh_var_int(sh, "tex_h", bound->params.h, true));
+    } else {
+        GLSLH("#define "$" textureSize("$", 0) \n", size, tex);
+    }
+    return size;
+}
+
+ident_t sh_tex_fetch(pl_shader sh, ident_t tex)
+{
+    ident_t fetch = sh_fresh(sh, "tex_fetch");
+    if (tex_sampler_type(sh, bound_tex(sh, tex)) == PL_SAMPLER_RECT) {
+        GLSLH("#define "$"(pos) texelFetch("$", pos) \n", fetch, tex);
+    } else {
+        GLSLH("#define "$"(pos) texelFetch("$", pos, 0) \n", fetch, tex);
+    }
+    return fetch;
+}
+
 bool sh_buf_desc_append(void *alloc, pl_gpu gpu,
                         struct pl_shader_desc *buf_desc,
                         struct pl_var_layout *out_layout,
@@ -614,11 +673,16 @@ size_t sh_buf_desc_size(const struct pl_shader_desc *buf_desc)
     return last->layout.offset + last->layout.size;
 }
 
+void sh_vdescribef(pl_shader sh, const char *fmt, va_list ap)
+{
+    sh_describe(sh, pl_vasprintf(sh->info->tmp, fmt, ap));
+}
+
 void sh_describef(pl_shader sh, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    sh_describe(sh, pl_vasprintf(sh->info->tmp, fmt, ap));
+    sh_vdescribef(sh, fmt, ap);
     va_end(ap);
 }
 
@@ -647,6 +711,14 @@ static const char *samplers2D[] = {
 ident_t sh_subpass(pl_shader sh, pl_shader sub)
 {
     pl_assert(sh->mutable);
+
+    if (sub->failed) {
+        // The sub-shader's GLSL buffer may contain a partially-emitted
+        // function body. Merging it would produce broken shader code.
+        // Propagate the failure to the parent so the caller bails out cleanly.
+        PL_TRACE(sh, "Attempting to merge a failed shader!");
+        return NULL_IDENT;
+    }
 
     if (sh->prefix == sub->prefix) {
         PL_TRACE(sh, "Can't merge shaders: conflicting identifiers!");
@@ -680,8 +752,9 @@ ident_t sh_subpass(pl_shader sh, pl_shader sub)
     sh->output_w = res_w;
     sh->output_h = res_h;
 
-    // Append the prelude and header
+    // Append the prelude, globals and header
     pl_str_builder_concat(sh->buffers[SH_BUF_PRELUDE], sub->buffers[SH_BUF_PRELUDE]);
+    pl_str_builder_concat(sh->buffers[SH_BUF_GLOBAL], sub->buffers[SH_BUF_GLOBAL]);
     pl_str_builder_concat(sh->buffers[SH_BUF_HEADER], sub->buffers[SH_BUF_HEADER]);
 
     // Append the body as a new header function
@@ -739,24 +812,24 @@ pl_str_builder sh_finalize_internal(pl_shader sh)
         return NULL;
 
     // Padding for readability
-    GLSLP("\n");
+    GLSLG("\n");
 
-    // Concatenate everything onto the prelude to form the final output
-    pl_str_builder_concat(sh->buffers[SH_BUF_PRELUDE], sh->buffers[SH_BUF_HEADER]);
+    // Concatenate everything onto the globals to form the final output
+    pl_str_builder_concat(sh->buffers[SH_BUF_GLOBAL], sh->buffers[SH_BUF_HEADER]);
 
     if (sh->input == PL_SHADER_SIG_SAMPLER) {
         pl_assert(sh->sampler_prefix);
-        GLSLP("%s "$"(%c%s src_tex, vec2 tex_coord) {\n",
+        GLSLG("%s "$"(%c%s src_tex, vec2 tex_coord) {\n",
               outsigs[sh->output], sh->name,
               sh->sampler_prefix,
               samplers2D[sh->sampler_type]);
     } else {
-        GLSLP("%s "$"(%s) {\n", outsigs[sh->output], sh->name, insigs[sh->input]);
+        GLSLG("%s "$"(%s) {\n", outsigs[sh->output], sh->name, insigs[sh->input]);
     }
 
-    pl_str_builder_concat(sh->buffers[SH_BUF_PRELUDE], sh->buffers[SH_BUF_BODY]);
-    pl_str_builder_concat(sh->buffers[SH_BUF_PRELUDE], sh->buffers[SH_BUF_FOOTER]);
-    GLSLP("%s\n}\n\n", retvals[sh->output]);
+    pl_str_builder_concat(sh->buffers[SH_BUF_GLOBAL], sh->buffers[SH_BUF_BODY]);
+    pl_str_builder_concat(sh->buffers[SH_BUF_GLOBAL], sh->buffers[SH_BUF_FOOTER]);
+    GLSLG("%s\n}\n\n", retvals[sh->output]);
 
     // Generate the shader info
     struct sh_info *info = sh->info;
@@ -796,7 +869,7 @@ next_step: ;
         info->info.description = (char *) info->desc.buf;
 
     sh->mutable = false;
-    return sh->buffers[SH_BUF_PRELUDE];
+    return sh->buffers[SH_BUF_GLOBAL];
 }
 
 const struct pl_shader_res *pl_shader_finalize(pl_shader sh)
@@ -808,7 +881,11 @@ const struct pl_shader_res *pl_shader_finalize(pl_shader sh)
     }
 
     pl_shader_info info = &sh->info->info;
-    pl_str_builder glsl = sh_finalize_internal(sh);
+    pl_str_builder body = sh_finalize_internal(sh);
+
+    // The prelude goes in front of everything else
+    pl_str_builder glsl = sh->buffers[SH_BUF_PRELUDE];
+    pl_str_builder_concat(glsl, body);
 
     // Turn ident_t into friendly strings before passing it to users
 #define FIX_IDENT(name) \
@@ -877,6 +954,7 @@ bool sh_require(pl_shader sh, enum pl_shader_sig insig, int w, int h)
     static const char *names[] = {
         [PL_SHADER_SIG_NONE]  = "PL_SHADER_SIG_NONE",
         [PL_SHADER_SIG_COLOR] = "PL_SHADER_SIG_COLOR",
+        [PL_SHADER_SIG_SAMPLER] = "PL_SHADER_SIG_SAMPLER",
     };
 
     // If we require an input, but there is none available - just get it from
@@ -923,32 +1001,45 @@ void *sh_require_obj(pl_shader sh, pl_shader_obj *ptr,
                      enum pl_shader_obj_type type, size_t priv_size,
                      void (*uninit)(pl_gpu gpu, void *priv))
 {
+    void *priv = sh_alloc_obj(SH_GPU(sh), ptr, type, priv_size, uninit);
+    if (!priv) {
+        sh->failed = true;
+        return NULL;
+    }
+
+    pl_shader_obj obj = *ptr;
+    PL_ARRAY_APPEND(sh, sh->obj, obj);
+    pl_rc_ref(&obj->rc);
+    return priv;
+}
+
+void *sh_alloc_obj(pl_gpu gpu, pl_shader_obj *ptr,
+                   enum pl_shader_obj_type type, size_t priv_size,
+                   void (*uninit)(pl_gpu gpu, void *priv))
+{
     if (!ptr)
         return NULL;
 
     pl_shader_obj obj = *ptr;
-    if (obj && obj->gpu != SH_GPU(sh)) {
-        SH_FAIL(sh, "Passed pl_shader_obj belongs to different GPU!");
+    if (obj && obj->gpu != gpu) {
+        PL_ERR(gpu, "Passed pl_shader_obj belongs to different GPU!");
         return NULL;
     }
 
     if (obj && obj->type != type) {
-        SH_FAIL(sh, "Passed pl_shader_obj of wrong type! Shader objects must "
-                "always be used with the same type of shader.");
+        PL_ERR(gpu, "Passed pl_shader_obj of wrong type! Shader objects must "
+               "always be used with the same type of shader.");
         return NULL;
     }
 
     if (!obj) {
         obj = pl_zalloc_ptr(NULL, obj);
         pl_rc_init(&obj->rc);
-        obj->gpu = SH_GPU(sh);
+        obj->gpu = gpu;
         obj->type = type;
         obj->priv = pl_zalloc(obj, priv_size);
         obj->uninit = uninit;
     }
-
-    PL_ARRAY_APPEND(sh, sh->obj, obj);
-    pl_rc_ref(&obj->rc);
 
     *ptr = obj;
     return obj->priv;
@@ -959,8 +1050,10 @@ ident_t sh_prng(pl_shader sh, bool temporal, ident_t *p_state)
     ident_t randfun = sh_fresh(sh, "rand"),
             state = sh_fresh(sh, "state");
 
-    // Based on pcg3d (http://jcgt.org/published/0009/03/02/)
-    GLSLP("#define prng_t uvec3\n");
+    // Based on pcg3d (http://jcgt.org/published/0009/03/02/). The result is
+    // made from the 24 high bits, which a float holds exactly, so that it
+    // stays below 1.0 (the full 32 bits would round up to 1.0 at the top)
+    GLSLG("#define prng_t uvec3\n");
     GLSLH("vec3 "$"(inout uvec3 s) {                    \n"
           "    s = 1664525u * s + uvec3(1013904223u);   \n"
           "    s.x += s.y * s.z;                        \n"
@@ -970,7 +1063,7 @@ ident_t sh_prng(pl_shader sh, bool temporal, ident_t *p_state)
           "    s.x += s.y * s.z;                        \n"
           "    s.y += s.z * s.x;                        \n"
           "    s.z += s.x * s.y;                        \n"
-          "    return vec3(s) * 1.0/float(0xFFFFFFFFu); \n"
+          "    return vec3(s >> 8u) * (1.0/16777216.0); \n"
           "}                                            \n",
           randfun);
 
@@ -987,4 +1080,256 @@ ident_t sh_prng(pl_shader sh, bool temporal, ident_t *p_state)
     ident_t res = sh_fresh(sh, "RAND");
     GLSLH("#define "$" ("$"("$"))\n", res, randfun, state);
     return res;
+}
+
+ident_t sh_median(pl_shader sh, const int n, uint8_t comps)
+{
+    ident_t sort2 = sh_fresh(sh, "sort2"), median = sh_fresh(sh, "median9");
+
+#pragma GLSLH                                                                   \
+    void $sort2(inout ${vecType: comps} a, inout ${vecType: comps} b)           \
+    {                                                                           \
+        ${vecType: comps} lo = min(a, b);                                       \
+        b = max(a, b);                                                          \
+        a = lo;                                                                 \
+    }                                                                           \
+
+    switch (n) {
+    case 9:
+#pragma GLSLH                                                                   \
+        ${vecType: comps} $median(${vecType: comps} v[9])                       \
+        {                                                                       \
+            $sort2(v[1], v[2]); $sort2(v[4], v[5]); $sort2(v[7], v[8]);         \
+            $sort2(v[0], v[1]); $sort2(v[3], v[4]); $sort2(v[6], v[7]);         \
+            $sort2(v[1], v[2]); $sort2(v[4], v[5]); $sort2(v[7], v[8]);         \
+            $sort2(v[0], v[3]); $sort2(v[5], v[8]); $sort2(v[4], v[7]);         \
+            $sort2(v[3], v[6]); $sort2(v[1], v[4]); $sort2(v[2], v[5]);         \
+            $sort2(v[4], v[7]); $sort2(v[4], v[2]); $sort2(v[6], v[4]);         \
+            $sort2(v[4], v[2]);                                                 \
+            return v[4];                                                        \
+        }
+        break;
+
+    default:
+        SH_FAIL(sh, "Unsupported median filter size: %d", n);
+        return NULL_IDENT;
+    }
+
+    return median;
+}
+
+ident_t sh_tex_load_block(pl_shader sh, int bw, int bh, uint8_t comps,
+                          ident_t tex)
+{
+    ident_t fn = sh_fresh(sh, "tex_load_block");
+
+#pragma GLSLH                                                                   \
+    void $fn(ivec2 pos, out ${vecType: comps} v[${const int: bw * bh}])         \
+    {                                                                           \
+        const ivec2 bs = ivec2(${const int: bw}, ${const int: bh});             \
+        ivec2 tex_size = ${texSize: tex};                                       \
+        for (int i = 0; i < bs.x * bs.y; i++) {                                 \
+            ivec2 p = pos + ivec2(i % bs.x, i / bs.x);                          \
+            p = clamp(p, ivec2(0), tex_size - 1);                               \
+            v[i] = texelFetch($tex, p, 0).${swizzle: comps};                    \
+        }                                                                       \
+    }
+
+    return fn;
+}
+
+ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
+                    const struct pl_tex_params *tpars)
+{
+    static const char * const types[] = { "vec4", "mat2x4", "mat3x4", "mat4" };
+    int comp[4] = {0}, n = 0;
+    for (int c = 0; c < 4; c++) {
+        if (comps & (1 << c))
+            comp[n++] = c;
+    }
+    pl_assert(n > 0);
+
+    // Gathering from components other than the first requires GLSL 400. Past
+    // two components, fetching each texel once beats a gather per component.
+    const bool gather = tpars->format->gatherable && n <= 2 &&
+                        (comps == 0x1 || sh_glsl(sh).version >= 400);
+    ident_t type = sh_fresh(sh, "quad_t"), fn = sh_fresh(sh, "tex_quad");
+    GLSLH("#define "$" %s\n", type, types[n - 1]);
+
+#pragma GLSLH                                                                   \
+    $type $fn(ivec2 pos)                                                        \
+    {                                                                           \
+        ivec2 tex_size = ${texSize: tex};                                       \
+        @if (gather) {                                                          \
+            vec2 coord = vec2(pos + 1) / vec2(tex_size);                        \
+            @if (n == 1) {                                                      \
+                @if (comp[0] == 0) {                                            \
+                    return textureGather($tex, coord).wzxy;                     \
+                @} else {                                                       \
+                    return textureGather($tex, coord,                           \
+                                         ${const int: comp[0]}).wzxy;           \
+                @}                                                              \
+            @} else {                                                           \
+                return $type(                                                   \
+                    textureGather($tex, coord, ${const int: comp[0]}).wzxy,     \
+                    textureGather($tex, coord, ${const int: comp[1]}).wzxy);    \
+            @}                                                                  \
+        @} else {                                                               \
+            ivec2 p0 = clamp(pos, ivec2(0), tex_size - 1);                      \
+            ivec2 p1 = clamp(pos + 1, ivec2(0), tex_size - 1);                  \
+            ivec2 p10 = ivec2(p1.x, p0.y), p01 = ivec2(p0.x, p1.y);             \
+            ${vecType: comps} t00 = texelFetch($tex, p0,  0).${swizzle: comps}; \
+            ${vecType: comps} t10 = texelFetch($tex, p10, 0).${swizzle: comps}; \
+            ${vecType: comps} t01 = texelFetch($tex, p01, 0).${swizzle: comps}; \
+            ${vecType: comps} t11 = texelFetch($tex, p1,  0).${swizzle: comps}; \
+            @if (n == 1) {                                                      \
+                return vec4(t00, t10, t01, t11);                                \
+            @} else {                                                           \
+                $type q;                                                        \
+                @for (c < n)                                                    \
+                    q[@c] = vec4(t00[@c], t10[@c], t01[@c], t11[@c]);           \
+                return q;                                                       \
+            @}                                                                  \
+        @}                                                                      \
+    }
+
+    return fn;
+}
+
+// Defines `void f(ivec2 pos, float fx, out float top[n], out float bot[n])`
+// which fills `top` and `bot` with `n` edge-clamped texels of the rows `pos.y`
+// and `pos.y + 1` of the component `comp` of the (pre-bound) texture `tex`,
+// starting from `pos.x`, each linearly interpolated with its right neighbour
+// by `fx`.
+static ident_t sh_tex_rows(pl_shader sh, int n, uint8_t comp, ident_t tex,
+                           const struct pl_tex_params *tpars)
+{
+    ident_t quad = sh_tex_quad(sh, 1 << comp, tex, tpars);
+    ident_t fn = sh_fresh(sh, "tex_rows");
+    const int quads = n / 2 + 1;
+
+#pragma GLSLH                                                                   \
+    void $fn(ivec2 pos, float fx, out float top[${const int: n}],               \
+             out float bot[${const int: n}])                                    \
+    {                                                                           \
+        vec4 q[${const int: quads}];                                            \
+        @for (i < quads)                                                        \
+            q[@i] = $quad(pos + ivec2(@i * 2, 0));                              \
+        @for (x < n) {                                                          \
+            top[@x] = mix(q[@x / 2][@x % 2],                                    \
+                          q[(@x + 1) / 2][(@x + 1) % 2], fx);                   \
+            bot[@x] = mix(q[@x / 2][@x % 2 + 2],                                \
+                          q[(@x + 1) / 2][(@x + 1) % 2 + 2], fx);               \
+        @}                                                                      \
+    }
+
+    return fn;
+}
+
+ident_t sh_block_ssd(pl_shader sh, int bw, int bh, uint8_t comp, ident_t tex,
+                     const struct pl_tex_params *tpars)
+{
+    ident_t rows = sh_tex_rows(sh, bw, comp, tex, tpars);
+    ident_t fn = sh_fresh(sh, "block_ssd");
+
+#pragma GLSLH                                                                   \
+    float $fn(float ref[${const int: bw * bh}], vec2 pos, float gain,           \
+              float limit)                                                      \
+    {                                                                           \
+        /* The samples share the fraction of `pos`: interpolate them from the   \
+         * texels under them, fetched two rows at a time. */                    \
+        const ivec2 bs = ivec2(${const int: bw}, ${const int: bh});             \
+        vec2 fl = floor(pos), fr = pos - fl;                                    \
+        float top[bs.x], bot[bs.x];                                             \
+        float prev[bs.x];                                                       \
+        float ssd = 0.0, d;                                                     \
+        @for (y < bh) {                                                         \
+            @if @(y % 2 == 0) {                                                 \
+                @if @(y == 0)                                                   \
+                    $rows(ivec2(fl), fr.x, top, bot);                           \
+                @for (x < bw) {                                                 \
+                    d = ref[@y * bs.x + @x]                                     \
+                      - gain * mix(top[@x], bot[@x], fr.y);                     \
+                    ssd += d * d;                                               \
+                @}                                                              \
+            @} else {                                                           \
+                prev = bot;                                                     \
+                $rows(ivec2(fl) + ivec2(0, @y + 1), fr.x, top, bot);            \
+                @for (x < bw) {                                                 \
+                    d = ref[@y * bs.x + @x]                                     \
+                      - gain * mix(prev[@x], top[@x], fr.y);                    \
+                    ssd += d * d;                                               \
+                @}                                                              \
+                if (ssd >= limit)                                               \
+                    return ssd;                                                 \
+            @}                                                                  \
+        @}                                                                      \
+        return ssd;                                                             \
+    }
+
+    return fn;
+}
+
+ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B, float C)
+{
+    pl_assert(B >= 0 && C >= 0);
+    ident_t fn = sh_fresh(sh, "bicubic");
+
+    // Explanation of how bicubic scaling with only 4 texel fetches is done:
+    //   http://www.mate.tue.nl/mate/pdfs/10318.pdf
+    //   'Efficient GPU-Based Texture Interpolation using Uniform B-Splines'
+#pragma GLSLH                                                       \
+    vec4 $fn(vec2 pos)                                              \
+    {                                                               \
+    const float k0 = ${const float: B / 6 + C};                     \
+    const float k1 = ${const float: 1 - B / 3};                     \
+    const float k2 = ${const float: 2 * B + C - 3};                 \
+    const float k3 = ${const float: 2 - 1.5f * B - C};              \
+    vec2 size = vec2(${texSize: tex});                              \
+    vec2 f  = fract(pos * size + vec2(0.5));                        \
+    vec2 f2 = f * f;                                                \
+    vec2 f3 = f2 * f;                                               \
+    vec2 g  = vec2(1.0) - f;                                        \
+    vec2 g2 = g * g;                                                \
+    vec2 g3 = g2 * g;                                               \
+    /* compute filter weights directly */                           \
+    vec2 w0 = k0 * g3;                                              \
+    vec2 w1 = k1 + k2 * f2 + k3 * f3;                               \
+    vec2 w2 = k1 + k2 * g2 + k3 * g3;                               \
+    vec2 w3 = k0 * f3;                                              \
+    @if (C > 0) {                                                   \
+        const float k4 = ${const float: C};                         \
+        w0 -= k4 * g2;                                              \
+        w3 -= k4 * f2;                                              \
+        /* The outer taps have negative weights, so the fast fetch  \
+         * trick doesn't work. The corner taps are also left out */ \
+        vec2 s = w1 + w2;                                           \
+        vec2 o = w2 / s - f;                                        \
+        vec4 p = pos.xyxy + $pt.xyxy * vec4(-1.0 - f, 1.0 + g);     \
+        vec2 pc = pos + $pt * o;                                    \
+        vec4 c  = textureLod($tex, pc, 0.0);                        \
+        vec4 c0 = textureLod($tex, vec2(p.x, pc.y), 0.0) * w0.x     \
+                + textureLod($tex, vec2(p.z, pc.y), 0.0) * w3.x;    \
+        vec4 c1 = textureLod($tex, vec2(pc.x, p.y), 0.0) * w0.y     \
+                + textureLod($tex, vec2(pc.x, p.w), 0.0) * w3.y;    \
+        vec4 sum = c * (s.x * s.y) + c0 * s.y + c1 * s.x;           \
+        /* total weight, using w0 + w3 = 1 - s */                   \
+        return sum / (s.x + s.y - s.x * s.y);                       \
+    @} else {                                                       \
+        vec4 s = vec4(w0 + w1, w2 + w3);                            \
+        vec4 o = vec4(w1, w3) / s + g.xyxy;                         \
+        o.xy -= vec2(2.0);                                          \
+        /* sample four corners, then interpolate */                 \
+        vec4 p = pos.xyxy + $pt.xyxy * o;                           \
+        vec4 c00 = textureLod($tex, p.xy, 0.0);                     \
+        vec4 c01 = textureLod($tex, p.xw, 0.0);                     \
+        vec4 c0 = mix(c01, c00, s.y);                               \
+        vec4 c10 = textureLod($tex, p.zy, 0.0);                     \
+        vec4 c11 = textureLod($tex, p.zw, 0.0);                     \
+        vec4 c1 = mix(c11, c10, s.y);                               \
+        return mix(c1, c0, s.x);                                    \
+    @}                                                              \
+    }
+
+    return fn;
 }

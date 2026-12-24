@@ -28,6 +28,7 @@
 #include <libplacebo/shaders/film_grain.h>
 #include <libplacebo/shaders/icc.h>
 #include <libplacebo/shaders/lut.h>
+#include <libplacebo/shaders/motion.h>
 #include <libplacebo/shaders/sampling.h>
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/swapchain.h>
@@ -53,6 +54,7 @@ enum pl_render_error {
     PL_RENDER_ERR_HOOKS             = 1 << 10,
     PL_RENDER_ERR_CONTRAST_RECOVERY = 1 << 11,
     PL_RENDER_ERR_BLUR              = 1 << 12,
+    PL_RENDER_ERR_FRAME_INTERPOLATION = 1 << 13,
 };
 
 // Struct describing current renderer state, including internal processing errors,
@@ -109,6 +111,7 @@ enum pl_clear_mode {
 enum pl_render_stage {
     PL_RENDER_STAGE_FRAME,  // full frame redraws, for fresh/uncached frames
     PL_RENDER_STAGE_BLEND,  // the output blend pass (only for pl_render_image_mix)
+    PL_RENDER_STAGE_MOTION, // the motion estimation pass
     PL_RENDER_STAGE_COUNT,
 };
 
@@ -164,10 +167,21 @@ struct pl_render_params {
     // `pl_render_image_mix` will use nearest-neighbour semantics. (Note that
     // this still goes through the redraw cache, unless you also enable
     // `skip_caching_single_frame`)
+    //
+    // Note: When `frame_interp_params` is set, this is only used as a fallback
+    // for vsyncs that have no pair of frames to interpolate between, or when
+    // frame interpolation fails.
     const struct pl_filter_config *frame_mixer;
 
+    // Configures frame interpolation (when using `pl_render_image_mix`). Does
+    // not require `frame_mixer` to be set, and takes precedence over it.
+    //
+    // If NULL, frame interpolation is disabled, and frames are mixed depending
+    // on `frame_mixer`.
+    const struct pl_frame_interp_params *frame_interp_params;
+
     // Configures the settings used to deband source textures. Leaving this as
-    // NULL disables debanding.
+    // NULL, or setting both `iterations` and `grain` to 0, disables debanding.
     //
     // Note: The `deband_params.grain` setting is automatically adjusted to
     // prevent blowing up on HDR sources. The user need not account for this.
@@ -202,7 +216,7 @@ struct pl_render_params {
     const struct pl_error_diffusion_kernel *error_diffusion;
 
     // Configures the settings used to simulate color blindness, if desired.
-    // If NULL, this feature is disabled.
+    // If NULL, or if no cones are affected, this feature is disabled.
     const struct pl_cone_params *cone_params;
 
     // Configures output blending. When rendering to the final target, the
@@ -274,6 +288,18 @@ struct pl_render_params {
     // indicates the relative fraction of the side length to round - a value
     // of 1.0 rounds the corners as much as possible.
     float corner_rounding;
+
+    // If set to a value above 0.0, the image's edges fade out smoothly instead
+    // of ending sharply, as if a feathered alpha mask had been applied. The
+    // value is the width (in pixels) of the fade inside the edge, up to half
+    // the shorter side.
+    float edge_feather;
+
+    // Transparency of the image itself, multiplied on top of any alpha
+    // channel it already has. 0.0 for opaque (the default), 1.0 for fully
+    // transparent. Like `corner_rounding`, this only affects the image, not
+    // the `border` around it.
+    float transparency;
 
     // --- Performance / quality trade-off options:
     // These should generally be left off where quality is desired, as they can
@@ -531,6 +557,13 @@ struct pl_frame {
     int num_planes;
     struct pl_plane planes[PL_MAX_PLANES];
 
+    // Optional enhancement layer for layered video formats. When set, points
+    // to a fully-described pl_frame whose planes are composed onto this
+    // (base layer) frame. Composition math is driven by metadata on the base
+    // frame. Currently used only for Dolby Vision Profile 7 FEL, gated by
+    // `repr.dovi->nlq_active`; ignored otherwise.
+    const struct pl_frame *enhancement_layer;
+
     // For interlaced frames. If set, this `pl_frame` corresponds to a single
     // field of the underlying source textures. `first_field` indicates which
     // of these fields is ordered first in time. `prev` and `next` should point
@@ -569,6 +602,14 @@ struct pl_frame {
     void (*release)(pl_gpu gpu, struct pl_frame *frame);
 
     // Color representation / encoding / semantics of this frame.
+    //
+    // Note: For PL_COLOR_SYSTEM_XYZ, `color.primaries` denotes the RGB color
+    // space that the XYZ tristimulus values are decoded into (or encoded
+    // from), which decides the white point treated as neutral. Unless the
+    // frame is explicitly tagged as PL_COLOR_TRC_LINEAR, XYZ is assumed to be
+    // DCDM X'Y'Z' (SMPTE ST 428-1), i.e. ST 428-1 encoded DCI-P3, and any
+    // tagged primaries/transfer are ignored. Linear light XYZ honors the
+    // tagged primaries, defaulting to BT.2020 (D65) if unknown.
     struct pl_color_repr repr;
     struct pl_color_space color;
 
@@ -614,11 +655,32 @@ struct pl_frame {
     // compensate).
     pl_rotation rotation;
 
+    // The pixel aspect ratio of this frame. This is informational only, since
+    // the effective DAR is already given by the relative ratio between the
+    // frame crop and the target crop. If left unset, defaults to 1.0.
+    //
+    // Note that this is relative to the raw (encoded) pixels, i.e. before
+    // application of any `rotation`.
+    float pixel_aspect_ratio;
+
     // A list of additional overlays associated with this frame. Note that will
     // be rendered directly onto intermediate/cache frames, so changing any of
     // these overlays may require flushing the renderer cache.
     const struct pl_overlay *overlays;
     int num_overlays;
+
+    // If set, will be called right before the overlays of this frame are
+    // drawn, which is after everything else of the frame was dispatched. This
+    // function *may* update `overlays` and `num_overlays`, under the rules of
+    // `acquire`, and it *may* block, for example on a thread that still
+    // prepares the overlays. A user who is going to block *should* call
+    // `pl_gpu_flush` first, so that the GPU works on the frame in the
+    // meantime. If this returns false, no overlays are drawn.
+    //
+    // Note: Like `acquire`, this might be called multiple times on the same
+    // frame. It is not called for a frame that comes from the frame cache,
+    // which already has its overlays.
+    bool (*acquire_overlays)(pl_gpu gpu, struct pl_frame *frame);
 
     // Note on subsampling and plane correspondence: All planes belonging to
     // the same frame will only be stretched by an integer multiple (or inverse
@@ -655,6 +717,9 @@ PL_API void pl_frame_set_chroma_location(struct pl_frame *frame,
 // Fills in a `pl_frame` based on a swapchain frame's FBO and metadata.
 PL_API void pl_frame_from_swapchain(struct pl_frame *out_frame,
                                     const struct pl_swapchain_frame *frame);
+
+// Helper function to get the canonical / reference size of a frame.
+PL_API void pl_frame_size(const struct pl_frame *frame, int *w, int *h);
 
 // Helper function to determine if a frame is logically cropped or not. In
 // particular, this is useful in determining whether or not an output frame
@@ -733,6 +798,12 @@ PL_API bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
 // dramatically (e.g. when switching to a different file).
 PL_API void pl_renderer_flush_cache(pl_renderer rr);
 
+// Releases *all* GPU resources held by this renderer, including intermediate
+// textures not affected by `pl_renderer_flush_cache()`.
+//
+// Resources will be recreated as needed on subsequent use.
+PL_API void pl_renderer_reset(pl_renderer rr);
+
 // Mirrors `pl_get_detected_hdr_metadata`, giving you the current internal peak
 // detection HDR metadata (when peak detection is active). Returns false if no
 // information is available (e.g. not HDR source, peak detection disabled).
@@ -782,7 +853,7 @@ struct pl_frame_mix {
     // Note: This function assumes zero-order-hold semantics, i.e. the frame at
     // timestamp 0.7 is intended to remain visible until timestamp 1.7, when
     // the next frame replaces it.
-    const float *timestamps;
+    const double *timestamps;
 
     // The duration for which the vsync being drawn will be held, using the
     // same scale as `timestamps`. If the display has an unknown or variable
@@ -792,7 +863,7 @@ struct pl_frame_mix {
     //
     // As an example, if `vsync_duration` is 0.4, then it's assumed that the
     // vsync being painted is visible for the period [0.0, 0.4].
-    float vsync_duration;
+    double vsync_duration;
 
     // Explanation of the frame mixing radius: The algorithm chosen in
     // `pl_render_params.frame_mixer` has a canonical radius equal to
@@ -813,11 +884,22 @@ struct pl_frame_mix {
 // increased by the corresponding ratio.
 static inline float pl_frame_mix_radius(const struct pl_render_params *params)
 {
-    // For backwards compatibility, allow !frame_mixer->kernel
-    if (!params->frame_mixer || !params->frame_mixer->kernel)
-        return 0.0;
+    float radius = 0.0f;
 
-    return params->frame_mixer->kernel->radius;
+    // For backwards compatibility, allow !frame_mixer->kernel
+    if (params->frame_mixer && params->frame_mixer->kernel)
+        radius = params->frame_mixer->kernel->radius;
+
+    // Duplicate-frame / anime cadence collapsing needs up to 3 frames of
+    // lookahead/lookbehind to span 2s/3s repeated frames.
+    if (params->frame_interp_params &&
+        params->frame_interp_params->dedup_threshold > 0.0f &&
+        radius < 3.0f)
+    {
+        radius = 3.0f;
+    }
+
+    return radius;
 }
 
 // Find closest frame to current PTS by zero-order hold semantics, or NULL.

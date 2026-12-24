@@ -46,18 +46,6 @@
 #define PL_VK_LOAD_FUN(inst, name, get_addr) \
     PL_VK_FUN(name) = (PFN_vk##name) get_addr(inst, "vk" #name);
 
-#ifndef VK_VENDOR_ID_NVIDIA
-#define VK_VENDOR_ID_NVIDIA 0x10DE
-#endif
-
-#ifndef VK_VENDOR_ID_APPLE
-#define VK_VENDOR_ID_APPLE 0x106B
-#endif
-
-#ifndef VK_VENDOR_ID_INTEL
-#define VK_VENDOR_ID_INTEL 0x8086
-#endif
-
 // Shared struct used to hold vulkan context information
 struct vk_ctx {
     pl_mutex lock;
@@ -121,6 +109,7 @@ struct vk_ctx {
     PL_VK_FUN(GetPhysicalDeviceProperties2);
     PL_VK_FUN(GetPhysicalDeviceQueueFamilyProperties);
     PL_VK_FUN(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+    PL_VK_FUN(GetPhysicalDeviceSurfaceCapabilities2KHR);
     PL_VK_FUN(GetPhysicalDeviceSurfaceFormatsKHR);
     PL_VK_FUN(GetPhysicalDeviceSurfacePresentModesKHR);
     PL_VK_FUN(GetPhysicalDeviceSurfaceSupportKHR);
@@ -207,7 +196,8 @@ struct vk_ctx {
     PL_VK_FUN(FreeCommandBuffers);
     PL_VK_FUN(FreeMemory);
     PL_VK_FUN(GetBufferMemoryRequirements);
-    PL_VK_FUN(GetDeviceQueue);
+    PL_VK_FUN(GetDeviceImageMemoryRequirements);
+    PL_VK_FUN(GetDeviceQueue2);
     PL_VK_FUN(GetImageDrmFormatModifierPropertiesEXT);
     PL_VK_FUN(GetImageMemoryRequirements2);
     PL_VK_FUN(GetImageSubresourceLayout);

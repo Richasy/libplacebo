@@ -54,6 +54,7 @@ struct priv {
     pl_rc_t frames_in_flight;       // number of frames currently queued
     bool suboptimal;                // true once VK_SUBOPTIMAL_KHR is returned
     bool needs_recreate;            // swapchain needs to be recreated
+    bool hidden;                    // surface had no extent on the last update
     bool has_swapchain_maintenance1;
     struct pl_color_repr color_repr;
     struct pl_color_space color_space;
@@ -208,11 +209,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
             int score = 0;
             switch (plfmt->component_depth[0]) {
                 case 8:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 10;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 8-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 10;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 10;
                     else if (disable10)
@@ -221,11 +222,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 20;
                     break;
                 case 10:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 30;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 10-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 30;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 20;
                     else if (disable10)
@@ -234,11 +235,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 30;
                     break;
                 case 16:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 20;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         score += 30;
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 20;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 30;
                     else if (disable10)
@@ -281,8 +282,10 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                 score += 2000;
             if (pl_color_transfer_is_hdr(space.transfer) == prefer_hdr)
                 score += 10000;
+            // For HDR hint prefer matching transfer functions, for SDR hint
+            // prioritize primaries.
             if (space.transfer == hint->transfer)
-                score += 20000;
+                score += prefer_hdr ? 20000 : 500;
             else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                 continue; // allow unknown (PASS_THROUGH_EXT) only if requested
 
@@ -544,14 +547,45 @@ static bool update_swapchain_info(struct priv *p, VkSwapchainCreateInfoKHR *info
                                   int w, int h)
 {
     struct vk_ctx *vk = p->vk;
+    p->hidden = false;
 
     // Query the supported capabilities and update this struct as needed
     VkSurfaceCapabilitiesKHR caps = {0};
-    VK(vk->GetPhysicalDeviceSurfaceCapabilitiesKHR(vk->physd, p->surf, &caps));
+    if (!vk->GetPhysicalDeviceSurfaceCapabilities2KHR) {
+        VK(vk->GetPhysicalDeviceSurfaceCapabilitiesKHR(vk->physd, p->surf, &caps));
+        goto caps_ready;
+    }
 
+    VkSurfacePresentModeKHR present_mode = {
+        .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR,
+        .presentMode = p->protoInfo.presentMode,
+    };
+    VkPhysicalDeviceSurfaceInfo2KHR surface_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+        .pNext = &present_mode,
+        .surface = p->surf,
+    };
+#ifdef VK_EXT_full_screen_exclusive
+    // Explicitly disallow full screen exclusive mode if possible
+    static const VkSurfaceFullScreenExclusiveInfoEXT fsinfo = {
+        .sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT,
+        .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT,
+    };
+    if (vk->AcquireFullScreenExclusiveModeEXT)
+        vk_link_struct(&surface_info, &fsinfo);
+#endif
+
+    VkSurfaceCapabilities2KHR surface_caps = {
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+    };
+    VK(vk->GetPhysicalDeviceSurfaceCapabilities2KHR(vk->physd, &surface_info, &surface_caps));
+    caps = surface_caps.surfaceCapabilities;
+
+caps_ready:
     // Check for hidden/invisible window
     if (!caps.currentExtent.width || !caps.currentExtent.height) {
         PL_DEBUG(vk, "maxImageExtent reported as 0x0, hidden window? skipping");
+        p->hidden = true;
         return false;
     }
 
@@ -679,8 +713,7 @@ static bool vk_sw_image_init(pl_swapchain sw, int idx)
 
     pl_assert(current->vkimages.elem[idx] != VK_NULL_HANDLE);
 
-    char name[32];
-    snprintf(name, sizeof(name), "swapchain #%d", idx);
+    char *name = pl_asprintf(NULL, "swapchain #%d", idx);
     pl_tex tex = pl_vulkan_wrap(gpu, pl_vulkan_wrap_params(
         .image = current->vkimages.elem[idx],
         .width = p->protoInfo.imageExtent.width,
@@ -690,8 +723,11 @@ static bool vk_sw_image_init(pl_swapchain sw, int idx)
         .debug_tag = name,
     ));
 
-    if (!tex)
+    if (!tex) {
+        pl_free(name);
         goto error;
+    }
+    pl_steal((void *) tex, name);
 
     current->images.elem[idx] = tex;
     current->vkimages.elem[idx] = VK_NULL_HANDLE;
@@ -750,19 +786,6 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
     p->needs_recreate = false;
     p->cur_width = sinfo.imageExtent.width;
     p->cur_height = sinfo.imageExtent.height;
-
-    bool use_deferred_alloc = p->has_swapchain_maintenance1;
-
-    // NVIDIA's drivers have a bug where using deferred memory allocation
-    // causes crashes in the driver. It's unclear why exactly it happens, but
-    // the issue is consistent across Windows and Linux drivers.
-    // See for more info <https://github.com/mpv-player/mpv/issues/17318>,
-    // <https://github.com/mpv-player/mpv/issues/17543>
-    if (vk->props.vendorID == VK_VENDOR_ID_NVIDIA)
-        use_deferred_alloc = false;
-
-    if (use_deferred_alloc)
-        sinfo.flags |= VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
 
     PL_DEBUG(sw, "(Re)creating swapchain of size %dx%d",
              sinfo.imageExtent.width,
@@ -866,11 +889,11 @@ static bool vk_sw_start_frame(pl_swapchain sw,
         return false;
     }
 
-    VkSemaphore sem_in = p->current->sems_in.elem[p->current->idx_sems_in];
-    p->current->idx_sems_in = (p->current->idx_sems_in + 1) % p->current->sems_in.num;
-    PL_TRACE(vk, "vkAcquireNextImageKHR signals 0x%"PRIx64, (uint64_t) sem_in);
-
     for (int attempts = 0; attempts < 2; attempts++) {
+        VkSemaphore sem_in = p->current->sems_in.elem[p->current->idx_sems_in];
+        p->current->idx_sems_in = (p->current->idx_sems_in + 1) % p->current->sems_in.num;
+        PL_TRACE(vk, "vkAcquireNextImageKHR signals 0x%"PRIx64, (uint64_t) sem_in);
+
         uint32_t imgidx = 0;
         VkResult res = vk->AcquireNextImageKHR(vk->dev, p->current->swapchain, UINT64_MAX,
                                                sem_in, VK_NULL_HANDLE, &imgidx);
@@ -957,7 +980,7 @@ static bool vk_sw_submit_frame(pl_swapchain sw)
         return false;
     }
 
-    struct vk_cmd *cmd = pl_vk_steal_cmd(gpu);
+    struct vk_cmd *cmd = CMD_BEGIN(GRAPHICS);
     if (!cmd) {
         pl_mutex_unlock(&p->lock);
         return false;
@@ -965,13 +988,13 @@ static bool vk_sw_submit_frame(pl_swapchain sw)
 
     pl_rc_ref(&p->frames_in_flight);
     vk_cmd_callback(cmd, VK_CB_FUNC(present_cb), p, NULL);
-    if (!vk_cmd_submit(&cmd)) {
+    int qidx = cmd->qindex;
+    if (!CMD_SUBMIT(&cmd)) {
         pl_mutex_unlock(&p->lock);
         return false;
     }
 
     struct vk_cmdpool *pool = vk->pool_graphics;
-    int qidx = pool->idx_queues;
     VkQueue queue = pool->queues[qidx];
 
     vk_rotate_queues(p->vk);
@@ -1046,8 +1069,9 @@ static bool vk_sw_resize(pl_swapchain sw, int *width, int *height)
     bool width_changed = *width && *width != p->cur_width,
          height_changed = *height && *height != p->cur_height;
 
+    // A hidden surface is no error, `vk_sw_start_frame` fails until it is back
     if (p->suboptimal || p->needs_recreate || width_changed || height_changed)
-        ok = vk_sw_recreate(sw, *width, *height);
+        ok = vk_sw_recreate(sw, *width, *height) || p->hidden;
 
     *width = p->cur_width;
     *height = p->cur_height;

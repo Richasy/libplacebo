@@ -156,7 +156,10 @@ bool pl_shader_fg_h274(pl_shader sh, pl_shader_obj *grain_state,
         group_sum = sh_fresh(sh, "group_sum");
         shmem_req += sizeof(int);
         GLSLH("shared int "$"; \n", group_sum);
-        GLSL($" = 0; barrier(); \n", group_sum);
+        GLSL("if (gl_LocalInvocationIndex == 0u) \n"
+             "    "$" = 0;                       \n"
+             "barrier();                         \n",
+             group_sum);
     }
 
     if (!sh_try_compute(sh, 8, 8, false, shmem_req)) {
@@ -190,9 +193,10 @@ bool pl_shader_fg_h274(pl_shader sh, pl_shader_obj *grain_state,
         },
     });
 
-    GLSL("ivec2 pos = ivec2(gl_GlobalInvocationID);     \n"
-         "color = vec4("$") * texelFetch("$", pos, 0);  \n",
-         SH_FLOAT(pl_color_repr_normalize(params->repr)), tex);
+    ident_t tex_scale = SH_FLOAT(pl_color_repr_normalize(params->repr));
+#pragma GLSL                                                                    \
+    ivec2 pos = ivec2(gl_GlobalInvocationID);                                   \
+    color = vec4($tex_scale) * ${texFetch: tex}(pos);
 
     const struct pl_h274_grain_data *data = &params->data.params.h274;
     ident_t scale_factor = sh_var(sh, (struct pl_shader_var) {

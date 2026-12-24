@@ -29,6 +29,7 @@
 
 enum {
     TMP_PRELUDE,   // GLSL version, global definitions, etc.
+    TMP_VARS,      // variables, also declared by the vertex shader
     TMP_MAIN,      // main GLSL shader body
     TMP_VERT_HEAD, // vertex shader inputs/outputs
     TMP_VERT_BODY, // vertex shader body
@@ -137,6 +138,11 @@ void pl_dispatch_destroy(pl_dispatch *ptr)
     pl_mutex_destroy(&dp->lock);
     pl_free(dp);
     *ptr = NULL;
+}
+
+pl_gpu pl_dispatch_gpu(pl_dispatch dp)
+{
+    return dp->gpu;
 }
 
 pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique)
@@ -304,6 +310,7 @@ static void generate_shaders(pl_dispatch dp,
     pl_str_builder shader_body = sh_finalize_internal(sh);
 
     pl_str_builder pre = dp->tmp[TMP_PRELUDE];
+    pl_str_builder vars = dp->tmp[TMP_VARS];
     ADD(pre, "#version %d%s\n", gpu->glsl.version,
         (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
     if (pass_params->type == PL_PASS_COMPUTE)
@@ -379,6 +386,10 @@ static void generate_shaders(pl_dispatch dp,
     if (has_gather && !gpu->glsl.gles)
         ADD(pre, "#extension GL_ARB_texture_gather : enable\n");
 
+    // The shader prelude may hold #extension directives, which have to come
+    // before any declaration
+    ADD_CAT(pre, sh->buffers[SH_BUF_PRELUDE]);
+
     if (gpu->glsl.gles) {
         // Use 32-bit precision for floats if possible
         ADD(pre, "#ifdef GL_FRAGMENT_PRECISION_HIGH \n"
@@ -387,16 +398,24 @@ static void generate_shaders(pl_dispatch dp,
                  "precision mediump float;          \n"
                  "#endif                            \n");
 
-        // Always use 16-bit precision for samplers
-        ADD(pre, "precision mediump sampler2D; \n");
+        // GLSL ES returns texture lookups at the precision of the sampler
+        ADD(pre, "precision highp sampler2D; \n");
         if (gpu->limits.max_tex_1d_dim)
-            ADD(pre, "precision mediump sampler1D; \n");
+            ADD(pre, "precision highp sampler1D; \n");
         if (gpu->limits.max_tex_3d_dim && gpu->glsl.version > 100)
-            ADD(pre, "precision mediump sampler3D; \n");
+            ADD(pre, "precision highp sampler3D; \n");
 
         // Integer math has a good chance of caring about precision
         ADD(pre, "precision highp int; \n");
     }
+
+    // The `precise` qualifier requires GLSL 4.00 / GLSL ES 3.20. On older
+    // GLSL ES versions, `precise` is a reserved keyword that cannot even be
+    // used as a macro name, so expand it through a macro with a safe name.
+    if (gpu->glsl.gles ? gpu->glsl.version >= 320 : gpu->glsl.version >= 400)
+        ADD(pre, "#define PRECISE precise \n");
+    else
+        ADD(pre, "#define PRECISE \n");
 
     // textureLod() doesn't work on external/rect samplers, simply disable
     // LOD sampling in this case. We don't currently support mipmaps anyway.
@@ -428,8 +447,8 @@ static void generate_shaders(pl_dispatch dp,
             });
         }
 
-        ADD(pre, "layout(std430, push_constant) uniform PushC ");
-        add_buffer_vars(dp, tmp, pre, pc_bvars.elem, pc_bvars.num);
+        ADD(vars, "layout(std430, push_constant) uniform PushC ");
+        add_buffer_vars(dp, tmp, vars, pc_bvars.elem, pc_bvars.num);
     }
 
     // Add all of the specialization constants
@@ -481,7 +500,7 @@ static void generate_shaders(pl_dispatch dp,
             if (gpu->glsl.vulkan) {
                 ADD(pre, "layout(binding=%d) uniform %c%s "$";\n",
                     desc->binding, prefix, type, id);
-            } else if (gpu->glsl.gles && prefix != ' ') {
+            } else if (gpu->glsl.gles) {
                 ADD(pre, "uniform highp %c%s "$";\n", prefix, type, id);
             } else {
                 ADD(pre, "uniform %c%s "$";\n", prefix, type, id);
@@ -500,6 +519,7 @@ static void generate_shaders(pl_dispatch dp,
             // type of data we will be reading/writing to this image.
             pl_tex tex = sd->binding.object;
             const char *format = tex->params.format->glsl_format;
+            char prefix = sampler_prefixes[tex->params.format->type];
             int dims = pl_tex_params_dimension(tex->params);
             if (gpu->glsl.vulkan) {
                 if (format) {
@@ -516,20 +536,23 @@ static void generate_shaders(pl_dispatch dp,
                 ADD(pre, " coherent");
             if (sd->memory & PL_MEMORY_VOLATILE)
                 ADD(pre, " volatile");
-            ADD(pre, " restrict uniform %s "$";\n",
-                types[dims], sh_ident_unpack(desc->name));
+            ADD(pre, " restrict uniform %c%s "$";\n",
+                prefix, types[dims], sh_ident_unpack(desc->name));
             break;
         }
 
-        case PL_DESC_BUF_UNIFORM:
+        case PL_DESC_BUF_UNIFORM: {
+            bool pass_ubo = i == pass->ubo_index && sh_buf_desc_size(&pass->ubo_desc);
+            pl_str_builder ubo = pass_ubo ? vars : pre;
             if (gpu->glsl.vulkan) {
-                ADD(pre, "layout(std140, binding=%d) ", desc->binding);
+                ADD(ubo, "layout(std140, binding=%d) ", desc->binding);
             } else {
-                ADD(pre, "layout(std140) ");
+                ADD(ubo, "layout(std140) ");
             }
-            ADD(pre, "uniform "$" ", sh_ident_unpack(desc->name));
-            add_buffer_vars(dp, tmp, pre, sd->buffer_vars, sd->num_buffer_vars);
+            ADD(ubo, "uniform "$" ", sh_ident_unpack(desc->name));
+            add_buffer_vars(dp, tmp, ubo, sd->buffer_vars, sd->num_buffer_vars);
             break;
+        }
 
         case PL_DESC_BUF_STORAGE:
             if (gpu->glsl.version >= 140)
@@ -589,12 +612,13 @@ static void generate_shaders(pl_dispatch dp,
         const struct pass_var *pv = &pass->vars[i];
         if (pv->type != PASS_VAR_GLOBAL)
             continue;
-        ADD(pre, "uniform ");
-        add_var(pre, var);
+        ADD(vars, "uniform ");
+        add_var(vars, var);
     }
 
     pl_str_builder glsl = dp->tmp[TMP_MAIN];
     ADD_CAT(glsl, pre);
+    ADD_CAT(glsl, vars);
 
     switch(pass_params->type) {
     case PL_PASS_RASTER: {
@@ -606,7 +630,9 @@ static void generate_shaders(pl_dispatch dp,
         bool has_loc = gpu->glsl.version >= 430;
 
         // Set up a trivial vertex shader
-        ADD_CAT(vert_head, pre);
+        ADD(vert_head, "#version %d%s\n", gpu->glsl.version,
+            (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
+        ADD_CAT(vert_head, vars);
         ADD(vert_body, "void main() {\n");
         for (int i = 0; i < sh->vas.num; i++) {
             const struct pl_vertex_attrib *va = &pass_params->vertex_attribs[i];
@@ -1035,7 +1061,7 @@ static void compute_vertex_attribs(pl_dispatch dp, pl_shader sh,
         .dynamic = true,
     });
 
-    GLSLP("#define frag_pos(id) (vec2(id) + vec2(0.5))  \n"
+    GLSLG("#define frag_pos(id) (vec2(id) + vec2(0.5))  \n"
           "#define frag_map(id) ("$" * frag_pos(id))    \n"
           "#define gl_FragCoord vec4(frag_pos(gl_GlobalInvocationID), 0.0, 1.0) \n",
           *out_scale);
@@ -1051,7 +1077,7 @@ static void compute_vertex_attribs(pl_dispatch dp, pl_shader sh,
             });
         }
 
-        GLSLP("#define "$"_map(id) "
+        GLSLG("#define "$"_map(id) "
              "(mix(mix("$", "$", frag_map(id).x), "
              "     mix("$", "$", frag_map(id).x), "
              "frag_map(id).y)) \n"
@@ -1221,6 +1247,12 @@ bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
     if (pl_tex_params_dimension(*tpars) != 2 || !tpars->renderable) {
         PL_ERR(dp, "Trying to dispatch a shader using an invalid target "
                "texture. The target must be a renderable 2D texture.");
+        goto error;
+    }
+
+    if (tpars->format->type == PL_FMT_UINT || tpars->format->type == PL_FMT_SINT) {
+        PL_ERR(dp, "Trying to dispatch a shader using an integer target "
+               "texture. This is not supported by pl_dispatch.\n");
         goto error;
     }
 
@@ -1487,6 +1519,12 @@ bool pl_dispatch_vertex(pl_dispatch dp, const struct pl_dispatch_vertex_params *
         goto error;
     }
 
+    if (tpars->format->type == PL_FMT_UINT || tpars->format->type == PL_FMT_SINT) {
+        PL_ERR(dp, "Trying to dispatch a shader using an integer target "
+               "texture. This is not supported by pl_dispatch.\n");
+        goto error;
+    }
+
     if (pl_shader_is_compute(sh)) {
         PL_ERR(dp, "Trying to dispatch a compute shader using pl_dispatch_vertex.");
         goto error;
@@ -1518,7 +1556,7 @@ bool pl_dispatch_vertex(pl_dispatch dp, const struct pl_dispatch_vertex_params *
         ident_t id = sh_fresh(sh, params->vertex_attribs[i].name);
         sh->vas.elem[i].attr = params->vertex_attribs[i];
         sh->vas.elem[i].attr.name = sh_ident_pack(id);
-        GLSLP("#define %s "$"\n", params->vertex_attribs[i].name, id);
+        GLSLG("#define %s "$"\n", params->vertex_attribs[i].name, id);
     }
 
     // Compute the coordinate projection matrix

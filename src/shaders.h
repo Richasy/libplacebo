@@ -58,7 +58,8 @@ static inline ident_t sh_ident_unpack(const char *name)
 }
 
 enum pl_shader_buf {
-    SH_BUF_PRELUDE, // extra #defines etc.
+    SH_BUF_PRELUDE, // #extension directives etc., before any declaration
+    SH_BUF_GLOBAL,  // #defines and other global definitions
     SH_BUF_HEADER,  // previous passes, helper function definitions, etc.
     SH_BUF_BODY,    // partial contents of the "current" function
     SH_BUF_FOOTER,  // will be appended to the end of the current function
@@ -123,8 +124,9 @@ struct pl_shader_t {
 void sh_deref(pl_shader sh);
 
 // Same as `pl_shader_finalize` but doesn't generate `sh->res`, instead returns
-// the string builder to be used to finalize the shader. Assumes the caller
-// will access the shader's internal fields directly.
+// the string builder with everything but the prelude, which the caller places
+// before any declaration. Assumes the caller will access the shader's internal
+// fields directly.
 pl_str_builder sh_finalize_internal(pl_shader sh);
 
 // Helper functions for convenience
@@ -202,6 +204,17 @@ ident_t sh_bind(pl_shader sh, pl_tex tex,
                 const char *name, const pl_rect2df *rect,
                 ident_t *out_pos, ident_t *out_pt);
 
+// Returns a macro that gives an ivec2 holding the size of the texture `tex`, in
+// texels per unit of its sampling coordinates. `tex` is either bound to `sh` or
+// the sampler that `sh` takes as its input. Available as `${texSize: tex}` in
+// #pragma GLSL.
+ident_t sh_tex_size(pl_shader sh, ident_t tex);
+
+// Returns a function-like macro `fetch(pos)` that loads the texel at the
+// integer coordinates `pos` of the texture `tex`. Available as
+// `${texFetch: tex}` in #pragma GLSL.
+ident_t sh_tex_fetch(pl_shader sh, ident_t tex);
+
 // Incrementally build up a buffer by adding new variable elements to the
 // buffer, resizing buf.buffer_vars if necessary. Returns whether or not the
 // variable could be successfully added (which may fail if you try exceeding
@@ -223,11 +236,13 @@ size_t sh_buf_desc_size(const struct pl_shader_desc *buf_desc);
     pl_str_builder_str((sh)->buffers[buf], str)
 
 #define GLSLP(...) sh_append(sh, SH_BUF_PRELUDE, __VA_ARGS__)
+#define GLSLG(...) sh_append(sh, SH_BUF_GLOBAL, __VA_ARGS__)
 #define GLSLH(...) sh_append(sh, SH_BUF_HEADER, __VA_ARGS__)
 #define GLSL(...)  sh_append(sh, SH_BUF_BODY, __VA_ARGS__)
 #define GLSLF(...) sh_append(sh, SH_BUF_FOOTER, __VA_ARGS__)
 
 // Attach a description to a shader
+void sh_vdescribef(pl_shader sh, const char *fmt, va_list ap);
 void sh_describef(pl_shader sh, const char *fmt, ...)
     PL_PRINTF(2, 3);
 
@@ -241,6 +256,21 @@ static inline void sh_describe(pl_shader sh, const char *desc)
 // the given size requirements. Errors and returns false otherwise.
 bool sh_require(pl_shader sh, enum pl_shader_sig insig, int w, int h);
 
+struct pl_dovi_metadata;
+
+// Add the NLQ-decoded enhancement-layer residual to the (already reshaped)
+// base layer. `el_signal` names a no-arg function (typically produced by
+// `sh_subpass`) returning a vec4 whose `.rgb` holds the EL sample codes at the
+// current output coordinate. No-op if `data` is NULL or `data->nlq_active` is
+// false.
+void sh_dovi_compose_nlq(pl_shader sh, const struct pl_dovi_metadata *data,
+                         ident_t el_signal);
+
+ident_t sh_pq_eotf(pl_shader sh, int comps);
+ident_t sh_pq_eotf_inv(pl_shader sh, int comps);
+ident_t sh_hlg_oetf(pl_shader sh, int comps);
+ident_t sh_hlg_oetf_inv(pl_shader sh, int comps);
+
 // Shader resources
 
 enum pl_shader_obj_type {
@@ -252,6 +282,7 @@ enum pl_shader_obj_type {
     PL_SHADER_OBJ_AV1_GRAIN,
     PL_SHADER_OBJ_FILM_GRAIN,
     PL_SHADER_OBJ_RESHAPE,
+    PL_SHADER_OBJ_MOTION,
 };
 
 struct pl_shader_obj_t {
@@ -270,14 +301,75 @@ void *sh_require_obj(pl_shader sh, pl_shader_obj *ptr,
 #define SH_OBJ(sh, ptr, type, t, uninit) \
     ((t*) sh_require_obj(sh, ptr, type, sizeof(t), uninit))
 
+// Like sh_require_obj() but just allocates a bare shader object
+void *sh_alloc_obj(pl_gpu gpu, pl_shader_obj *ptr,
+                   enum pl_shader_obj_type type, size_t priv_size,
+                   void (*uninit)(pl_gpu gpu, void *priv));
+
+// Returns `obj`'s private data, or NULL if `obj` is NULL or of the wrong type.
+// Never creates a new shader, unlike `sh_require_obj`.
+static inline void *sh_lookup_obj(pl_shader_obj obj, enum pl_shader_obj_type type)
+{
+    if (!obj || obj->type != type)
+        return NULL;
+
+    return obj->priv;
+}
+
+#define SH_OBJ_LOOKUP(obj, type, t) \
+    ((t*) sh_lookup_obj(obj, type))
+
 // Initializes a PRNG. The resulting string will directly evaluate to a
-// pseudorandom, uniformly distributed vec3 from [0.0,1.0]. Since this
+// pseudorandom, uniformly distributed vec3 from [0.0,1.0). Since this
 // algorithm works by mutating a state variable, if the user wants to use the
 // resulting PRNG inside a subfunction, they must add an extra `inout prng_t %s`
 // with the contents of `state` to the signature. (Optional)
 //
 // If `temporal` is set, the PRNG will vary across frames.
 ident_t sh_prng(pl_shader sh, bool temporal, ident_t *state);
+
+// Defines a function returning the median of an array of N values of the
+// float vector type of `mask`, per component, and returns its name.
+//
+// Note: Not all values of N are implemented; see `src/shaders.c` for a list.
+ident_t sh_median(pl_shader sh, const int N, uint8_t comps);
+
+// Defines `void f(ivec2 pos, out T v[bw * bh])` which fills `v` with the
+// `bw x bh` edge-clamped texels of the (pre-bound) texture `tex`, starting
+// from the top-left pixel at `pos`, in row-major order.
+ident_t sh_tex_load_block(pl_shader sh, int bw, int bh, uint8_t comps,
+                          ident_t tex);
+
+// Defines `T f(ivec2 pos)`, returning the components `comps` of the 2x2
+// edge-clamped texels of the (pre-bound) texture `tex`: for each component, a
+// vec4 of its texels in row-major order. `T` is `vec4` for a single component,
+// or else `matNx4`, with a column per component.
+ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
+                    const struct pl_tex_params *tpars);
+
+// Defines `float f(float ref[bw * bh], vec2 pos, float gain, float limit)`
+// which returns the sum of squared differences between the `bw x bh` block
+// `ref`, in row-major order, and the bilinear samples of the component `comp`
+// of the (pre-bound) texture `tex` starting from `pos` (in texels, with texel
+// centres at integers), scaled by `gain`. Returns early, every two rows, once
+// the sum reaches `limit`.
+ident_t sh_block_ssd(pl_shader sh, int bw, int bh, uint8_t comp, ident_t tex,
+                     const struct pl_tex_params *tpars);
+
+// Defines a function `vec4 fn(vec2 pos)` sampling `tex` (with texels of the
+// size `pt`, bound with linear sampling) with a cubic BC-spline, and returns
+// its name. Note that for C > 0, this is only an approximation.
+ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B, float C);
+
+// Like `pl_shader_dither` and `pl_shader_error_diffusion`, but quantizing to
+// `steps` steps per unit instead of 2^new_depth - 1
+struct pl_dither_params;
+struct pl_error_diffusion_params;
+void sh_dither(pl_shader sh, int new_depth, float steps,
+               pl_shader_obj *dither_state,
+               const struct pl_dither_params *params);
+bool sh_error_diffusion(pl_shader sh, const struct pl_error_diffusion_params *params,
+                        float steps);
 
 // Backing memory type
 enum sh_lut_type {

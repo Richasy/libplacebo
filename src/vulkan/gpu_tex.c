@@ -39,9 +39,15 @@ void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
             qf = cmd->pool->qf;
     }
 
+    // A barrier without any access of its own hands the image over to an
+    // external user (pl_vulkan_hold_ex), who may write to it. It has to be
+    // ordered after every previous read and write on every queue, so treat it
+    // as a write for the purpose of dependency tracking
+    bool is_sync = stage == VK_PIPELINE_STAGE_2_NONE;
     struct vk_sync_scope last;
     bool is_trans = layout != tex_vk->layout, is_xfer = qf != tex_vk->qf;
-    last = vk_sem_barrier(cmd, &tex_vk->sem, stage, access, is_trans || is_xfer);
+    last = vk_sem_barrier(cmd, &tex_vk->sem, stage, access,
+                          is_trans || is_xfer || is_sync);
 
     VkImageMemoryBarrier2 barr = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -66,15 +72,23 @@ void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
         barr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
+    // A synchronization point without any access stage of its own has to
+    // wait for all commands instead, a wait limited to no stage orders nothing
+    VkPipelineStageFlags2 wait_stage = stage;
+    if (wait_stage == VK_PIPELINE_STAGE_2_NONE)
+        wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
     if (tex_vk->ext_deps.num) {
         // We need to guarantee that all external dependencies are satisfied
         // before the barrier begins executing. The easiest way to ensure this
         // is to add the stage mask at which we wait for the external dependency
         // to the source stage mask of the image barrier.
-        barr.srcStageMask |= stage;
+        barr.srcStageMask |= wait_stage;
     }
 
-    if (last.access || is_trans || is_xfer) {
+    bool write_after_read = (access & vk_access_write) && last.stage &&
+                            last.queue == cmd->queue && !is_sync;
+    if (is_trans || is_xfer || (last.access && !is_sync) || write_after_read) {
         vk_cmd_barrier(cmd, &(VkDependencyInfo) {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1,
@@ -87,7 +101,7 @@ void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
     vk_cmd_callback(cmd, VK_CB_FUNC(vk_tex_deref), gpu, tex);
 
     for (int i = 0; i < tex_vk->ext_deps.num; i++)
-        vk_cmd_dep(cmd, stage, tex_vk->ext_deps.elem[i]);
+        vk_cmd_dep(cmd, wait_stage, tex_vk->ext_deps.elem[i]);
     tex_vk->ext_deps.num = 0;
 }
 
@@ -315,21 +329,6 @@ pl_tex vk_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
     if (host_writable || tex->params.blit_dst)
         usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    // Opportunistically try and use host image copies if possible
-    const VkDeviceSize size_estimate = fmt->internal_size * PL_ALIGN2(params->w, 8) *
-                                       PL_MAX(params->h, 1) * PL_MAX(params->d, 1);
-    if (((tex->params.host_readable && p->host_dl_layouts.num) ||
-         (host_writable && p->host_ul_layouts.num)) && fmtp->can_host_copy &&
-        (p->rebar_enabled || size_estimate < gpu->limits.max_mapped_vram / 1024))
-        usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
-
-    if (!usage) {
-        // Vulkan requires images have at least *some* image usage set, but our
-        // API is perfectly happy with a (useless) image. So just put
-        // VK_IMAGE_USAGE_TRANSFER_DST_BIT since this harmless.
-        usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    }
-
     if (tex_vk->num_planes) {
         flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -430,6 +429,41 @@ pl_tex vk_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
         pl_assert(drm_list.drmFormatModifierCount > 0);
         vk_link_struct(&iinfo, &drm_list);
         iinfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    }
+
+    // Opportunistically try and use host image copies if possible. On
+    // implementations where identicalMemoryTypeRequirements is false, adding
+    // HOST_TRANSFER_BIT can eliminate every memory type for an image. Probe
+    // if the image would be usable with HOST_TRANSFER_BIT.
+    const VkDeviceSize size_estimate = fmt->internal_size * PL_ALIGN2(params->w, 8) *
+                                       PL_MAX(params->h, 1) * PL_MAX(params->d, 1);
+    if (((tex->params.host_readable && p->host_dl_layouts.num) ||
+         (host_writable && p->host_ul_layouts.num)) && fmtp->can_host_copy &&
+        (p->rebar_enabled || size_estimate < gpu->limits.max_mapped_vram / 1024))
+    {
+        bool ok = p->host_copy_identical;
+        if (!ok && vk->GetDeviceImageMemoryRequirements) {
+            VkImageCreateInfo probe_iinfo = iinfo;
+            probe_iinfo.usage = iinfo.usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+            VkDeviceImageMemoryRequirements probe_info = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+                .pCreateInfo = &probe_iinfo,
+            };
+            VkMemoryRequirements2 probe_reqs = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            };
+            vk->GetDeviceImageMemoryRequirements(vk->dev, &probe_info, &probe_reqs);
+            ok = probe_reqs.memoryRequirements.memoryTypeBits != 0;
+        }
+        if (ok)
+            iinfo.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+    }
+
+    if (!iinfo.usage) {
+        // Vulkan requires images have at least *some* image usage set, but our
+        // API is perfectly happy with a (useless) image. So just put
+        // VK_IMAGE_USAGE_TRANSFER_DST_BIT since this harmless.
+        iinfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
     // Double-check physical image format limits and fail if invalid
@@ -877,10 +911,11 @@ static bool try_host_xfer(pl_gpu gpu, pl_tex tex, bool upload)
     struct pl_vk *p = PL_PRIV(gpu);
     struct vk_ctx *vk = p->vk;
     struct pl_tex_vk *tex_vk = PL_PRIV(tex);
+    const PL_ARRAY(VkImageLayout) *src_layouts = (void *) &p->host_dl_layouts;
     const PL_ARRAY(VkImageLayout) *layouts = upload ? (void *) &p->host_ul_layouts
-                                                    : (void *) &p->host_dl_layouts;
+                                                    : (void *) src_layouts;
 
-    if (!(tex_vk->usage_flags & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) |
+    if (!(tex_vk->usage_flags & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) ||
         !layouts->num || tex->params.format->emulated)
         return false;
 
@@ -889,10 +924,25 @@ static bool try_host_xfer(pl_gpu gpu, pl_tex tex, bool upload)
     if (vk_tex_poll(gpu, tex, 0) || tex_vk->ext_deps.num)
         return false;
 
-    for (int i = 0; i < layouts->num; i++) {
-        if (tex_vk->layout == layouts->elem[i])
-            return true;
+    if (tex_vk->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        for (int i = 0; i < layouts->num; i++) {
+            if (tex_vk->layout == layouts->elem[i])
+                return true;
+        }
     }
+
+    // Check if old layout transition is supported. The implementation must
+    // include the VK_IMAGE_LAYOUT_GENERAL layout in supported dst layouts, so
+    // no need to check.
+    bool old_supported = false;
+    for (int i = 0; i < src_layouts->num; i++) {
+        if (tex_vk->layout == src_layouts->elem[i]) {
+            old_supported = true;
+            break;
+        }
+    }
+    if (!old_supported)
+        return false;
 
     // Need to perform a layout transition
     VK(vk->TransitionImageLayoutEXT(vk->dev, 1, &(VkHostImageLayoutTransitionInfoEXT) {
@@ -936,7 +986,7 @@ static bool vk_tex_upload_host(pl_gpu gpu, const struct pl_tex_transfer_params *
             .memoryRowLength = params->row_pitch / fmt->texel_size,
             .memoryImageHeight = params->depth_pitch / params->row_pitch,
             .imageOffset = { rc.x0, rc.y0, rc.z0 },
-            .imageExtent = { rc.x1, rc.y1, rc.z1 },
+            .imageExtent = { pl_rect_w(rc), pl_rect_h(rc), pl_rect_d(rc) },
             .imageSubresource = {
                 .aspectMask = tex_vk->aspect,
                 .layerCount = 1,
@@ -1054,7 +1104,7 @@ bool vk_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
             .bufferRowLength = params->row_pitch / fmt->texel_size,
             .bufferImageHeight = params->depth_pitch / params->row_pitch,
             .imageOffset = { rc.x0, rc.y0, rc.z0 },
-            .imageExtent = { rc.x1, rc.y1, rc.z1 },
+            .imageExtent = { pl_rect_w(rc), pl_rect_h(rc), pl_rect_d(rc) },
             .imageSubresource = {
                 .aspectMask = tex_vk->aspect,
                 .layerCount = 1,
@@ -1186,7 +1236,7 @@ bool vk_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
             .bufferRowLength = params->row_pitch / fmt->texel_size,
             .bufferImageHeight = params->depth_pitch / params->row_pitch,
             .imageOffset = { rc.x0, rc.y0, rc.z0 },
-            .imageExtent = { rc.x1, rc.y1, rc.z1 },
+            .imageExtent = { pl_rect_w(rc), pl_rect_h(rc), pl_rect_d(rc) },
             .imageSubresource = {
                 .aspectMask = tex_vk->aspect,
                 .layerCount = 1,
@@ -1295,7 +1345,7 @@ pl_tex pl_vulkan_wrap(pl_gpu gpu, const struct pl_vulkan_wrap_params *params)
 #define MASK(field, cap)                                                        \
     do {                                                                        \
         if (tex->params.field && !(fmt->caps & cap)) {                          \
-            PL_WARN(gpu, "Masking `" #field "` from wrapped texture because "   \
+            PL_DEBUG(gpu, "Masking `" #field "` from wrapped texture because "   \
                     "the corresponding format '%s' does not support " #cap,     \
                     fmt->name);                                                 \
             tex->params.field = false;                                          \

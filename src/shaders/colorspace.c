@@ -48,6 +48,93 @@ void pl_shader_set_alpha(pl_shader sh, struct pl_color_repr *repr,
     }
 }
 
+// SMPTE ST 2084 EOTF
+ident_t sh_pq_eotf(pl_shader sh, int comps)
+{
+    const uint8_t mask = (1 << comps) - 1;
+    ident_t fun = sh_fresh(sh, "pq_eotf");
+#pragma GLSLH                                                                   \
+    ${vecType: mask} $fun(${vecType: mask} x)                                   \
+    {                                                                           \
+        x = pow(clamp(x, 0.0, 1.0),                                             \
+                ${vecType: mask}(1.0 / ${const float: PQ_M2}));                 \
+        x = max(x - ${const float: PQ_C1}, 0.0)                                 \
+            / (${const float: PQ_C2} - ${const float: PQ_C3} * x);              \
+        return pow(x, ${vecType: mask}(1.0 / ${const float: PQ_M1}));           \
+    }
+    return fun;
+}
+
+// SMPTE ST 2084 inverse EOTF
+ident_t sh_pq_eotf_inv(pl_shader sh, int comps)
+{
+    const uint8_t mask = (1 << comps) - 1;
+    ident_t fun = sh_fresh(sh, "pq_eotf_inv");
+#pragma GLSLH                                                                   \
+    ${vecType: mask} $fun(${vecType: mask} x)                                   \
+    {                                                                           \
+        x = pow(max(x, 0.0), ${vecType: mask}(${const float: PQ_M1}));          \
+        x = (${const float: PQ_C1} + ${const float: PQ_C2} * x)                 \
+            / (1.0 + ${const float: PQ_C3} * x);                                \
+        return pow(x, ${vecType: mask}(${const float: PQ_M2}));                 \
+    }
+    return fun;
+}
+
+// ITU-R BT.2100 HLG inverse OETF
+ident_t sh_hlg_oetf_inv(pl_shader sh, int comps)
+{
+    const uint8_t mask = (1 << comps) - 1;
+    ident_t fun = sh_fresh(sh, "hlg_oetf_inv");
+#pragma GLSLH                                                                   \
+    ${vecType: mask} $fun(${vecType: mask} x)                                   \
+    {                                                                           \
+        ${vecType: mask} lo = 4.0 * x * x;                                      \
+        ${vecType: mask} hi = exp((x - ${const float: HLG_C})                   \
+                                  * (1.0 / ${const float: HLG_A}))              \
+                              + ${const float: HLG_B};                          \
+    @if (comps > 1)                                                             \
+        return mix(lo, hi, lessThan(${vecType: mask}(0.5), x));                 \
+    @else                                                                       \
+        return mix(lo, hi, 0.5 < x);                                            \
+    }
+    return fun;
+}
+
+// ITU-R BT.2100 HLG OETF
+ident_t sh_hlg_oetf(pl_shader sh, int comps)
+{
+    const uint8_t mask = (1 << comps) - 1;
+    ident_t fun = sh_fresh(sh, "hlg_oetf");
+#pragma GLSLH                                                                   \
+    ${vecType: mask} $fun(${vecType: mask} x)                                   \
+    {                                                                           \
+        ${vecType: mask} lo = 0.5 * sqrt(max(x, 0.0));                          \
+        ${vecType: mask} hi = ${const float: HLG_A}                             \
+                              * log(x - ${const float: HLG_B})                  \
+                              + ${const float: HLG_C};                          \
+    @if (comps > 1)                                                             \
+        return mix(lo, hi, lessThan(${vecType: mask}(1.0), x));                 \
+    @else                                                                       \
+        return mix(lo, hi, 1.0 < x);                                            \
+    }
+    return fun;
+}
+
+// System gamma of the HLG OOTF, the extended range formula of ITU-R
+// BT.2100-3 table 5, note 5f, for every peak. BT.2390-12 says it as good
+// as the log10 formula between 400 and 2000 cd/m2 too, so use it.
+static float hlg_system_gamma(float peak)
+{
+    return 1.2f * powf(1.111f, log2f(peak / HLG_REF));
+}
+
+// HLG black lift (ITU-R BT.2100 table 5)
+static float hlg_black_lift(float min, float max, float y)
+{
+    return sqrtf(3 * powf(min / max, 1 / y));
+}
+
 #ifdef PL_HAVE_DOVI
 static inline void reshape_mmr(pl_shader sh, ident_t mmr, bool single,
                                int min_order, int max_order)
@@ -60,7 +147,7 @@ static inline void reshape_mmr(pl_shader sh, ident_t mmr, bool single,
 
     assert(min_order <= max_order);
     if (min_order < max_order)
-        GLSL("uint order = uint(coeffs.w); \n");
+        GLSL("int order = int(coeffs.w); \n");
 
     GLSL("vec4 sigX;                            \n"
          "s = coeffs.x;                         \n"
@@ -103,11 +190,71 @@ static inline void reshape_poly(pl_shader sh)
 }
 #endif
 
+void sh_dovi_compose_nlq(pl_shader sh, const struct pl_dovi_metadata *data,
+                         ident_t el_signal)
+{
+#ifdef PL_HAVE_DOVI
+    if (!data || !data->nlq_active)
+        return;
+
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+
+    float offset[3], slope[3], threshold[3], hdr_max[3];
+    for (int c = 0; c < 3; c++) {
+        offset[c] = data->nlq[c].offset;
+        slope[c] = data->nlq[c].deadzone_slope;
+        threshold[c] = data->nlq[c].deadzone_threshold;
+        hdr_max[c] = data->nlq[c].hdr_in_max;
+    }
+
+    ident_t off = sh_var(sh, (struct pl_shader_var) {
+        .var  = pl_var_vec3("nlq_offset"),
+        .data = offset,
+    });
+    ident_t slp = sh_var(sh, (struct pl_shader_var) {
+        .var  = pl_var_vec3("nlq_slope"),
+        .data = slope,
+    });
+    ident_t thr = sh_var(sh, (struct pl_shader_var) {
+        .var  = pl_var_vec3("nlq_threshold"),
+        .data = threshold,
+    });
+    ident_t mx = sh_var(sh, (struct pl_shader_var) {
+        .var  = pl_var_vec3("nlq_max"),
+        .data = hdr_max,
+    });
+
+    // LINEAR_DZ dequantization of the EL codes, rounded to integers after
+    // the resampling: rr = 0 gives no residual, otherwise
+    //   residual = sign(rr) * ((|rr| - 0.5) * slope + threshold)
+    // bounded by hdr_in_max
+#pragma GLSL /* sh_dovi_compose_nlq */                                  \
+    {                                                                   \
+    vec3 rr = round($el_signal().rgb - $off);                           \
+    vec3 res = sign(rr) * ((abs(rr) - 0.5) * $slp + $thr);              \
+    color.rgb += clamp(res, -$mx, $mx);                                 \
+    color.rgb = clamp(color.rgb, 0.0, 1.0);                             \
+    }
+#endif
+}
+
 void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
 {
 #ifdef PL_HAVE_DOVI
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0) || !data)
         return;
+
+    // Clamp every component to its own pivot range, also for the components
+    // that the MMR mapping of another component reads
+    float lo[3] = {0.0, 0.0, 0.0}, hi[3] = {1.0, 1.0, 1.0};
+    for (int c = 0; c < 3; c++) {
+        const struct pl_reshape_data *comp = &data->comp[c];
+        if (comp->num_pivots) {
+            lo[c] = comp->pivots[0];
+            hi[c] = comp->pivots[comp->num_pivots - 1];
+        }
+    }
 
     sh_describe(sh, "reshaping");
     GLSL("// pl_shader_reshape                  \n"
@@ -115,7 +262,15 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
          "vec3 sig;                             \n"
          "vec4 coeffs;                          \n"
          "float s;                              \n"
-         "sig = clamp(color.rgb, 0.0, 1.0);     \n");
+         "sig = clamp(color.rgb, "$", "$");     \n",
+         sh_var(sh, (struct pl_shader_var) {
+             .var  = pl_var_vec3("pivot_lo"),
+             .data = lo,
+         }),
+         sh_var(sh, (struct pl_shader_var) {
+             .var  = pl_var_vec3("pivot_hi"),
+             .data = hi,
+         }));
 
     float coeffs_data[8][4];
     float mmr_packed_data[8*6][4];
@@ -255,15 +410,7 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
             GLSL("} \n");
         }
 
-        ident_t lo = sh_var(sh, (struct pl_shader_var) {
-            .var = pl_var_float("lo"),
-            .data = &comp->pivots[0],
-        });
-        ident_t hi = sh_var(sh, (struct pl_shader_var) {
-            .var = pl_var_float("hi"),
-            .data = &comp->pivots[comp->num_pivots - 1],
-        });
-        GLSL("color[%d] = clamp(s, "$", "$"); \n", c, lo, hi);
+        GLSL("color[%d] = clamp(s, 0.0, 1.0); \n", c);
     }
 
     GLSL("} \n");
@@ -272,9 +419,12 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
 #endif
 }
 
-void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
-                            const struct pl_color_adjustment *params)
+void pl_shader_decode_color_ex(pl_shader sh,
+                               const struct pl_color_decode_args *args)
 {
+    struct pl_color_repr *repr = args->repr;
+    const struct pl_color_adjustment *params = args->color_adjustment;
+
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
 
@@ -282,17 +432,34 @@ void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
     GLSL("// pl_shader_decode_color \n"
          "{ \n");
 
-    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION)
-    {
-        ident_t scale = SH_FLOAT(pl_color_repr_normalize(repr));
-        GLSL("color.rgb *= vec3("$"); \n", scale);
+    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION) {
+        // The reshaping maps the sample code divided by 2^BL_bit_depth
+        int depth;
+        float scale = pl_color_repr_code_scale(repr, &depth);
+        scale = ldexpf(scale, -depth);
+        GLSL("color.rgb *= vec3("$"); \n", SH_FLOAT(scale));
     }
 
     if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION)
         pl_shader_dovi_reshape(sh, repr->dovi);
 
+    // Dolby Vision FEL composition
+    if (args->enhancement_layer && repr->sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+        repr->dovi && repr->dovi->nlq_active)
+    {
+        ident_t el = sh_subpass(sh, args->enhancement_layer);
+        if (!el) {
+            SH_FAIL(sh, "Failed merging the enhancement layer shader");
+            return;
+        }
+        sh_dovi_compose_nlq(sh, repr->dovi, el);
+    }
+
     enum pl_color_system orig_sys = repr->sys;
-    pl_transform3x3 tr = pl_color_repr_decode(repr, params);
+    pl_transform3x3 tr = pl_color_repr_decode_ex(repr, pl_color_repr_decode_params(
+        .adjustment = params,
+        .primaries  = args->primaries,
+    ));
 
     if (memcmp(&tr, &pl_transform3x3_identity, sizeof(tr))) {
         ident_t cmat = sh_var(sh, (struct pl_shader_var) {
@@ -311,37 +478,37 @@ void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
     switch (orig_sys) {
     case PL_COLOR_SYSTEM_BT_2020_C:
         // Conversion for C'rcY'cC'bc via the BT.2020 CL system:
-        // C'bc = (B'-Y'c) / 1.9404  | C'bc <= 0
-        //      = (B'-Y'c) / 1.5816  | C'bc >  0
+        // C'bc = (B'-Y'c) / (2 Nb)  | C'bc <= 0
+        //      = (B'-Y'c) / (2 Pb)  | C'bc >  0
         //
-        // C'rc = (R'-Y'c) / 1.7184  | C'rc <= 0
-        //      = (R'-Y'c) / 0.9936  | C'rc >  0
+        // C'rc = (R'-Y'c) / (2 Nr)  | C'rc <= 0
+        //      = (R'-Y'c) / (2 Pr)  | C'rc >  0
         //
-        // as per the BT.2020 specification, table 4. This is a non-linear
-        // transformation because (constant) luminance receives non-equal
-        // contributions from the three different channels.
-        GLSL("// constant luminance conversion                              \n"
-             "color.br = color.br * mix(vec2(1.5816, 0.9936),               \n"
-             "                          vec2(1.9404, 1.7184),               \n"
-             "                          lessThanEqual(color.br, vec2(0.0))) \n"
-             "           + color.gg;                                        \n");
-        // Expand channels to camera-linear light. This shader currently just
-        // assumes everything uses the BT.2020 12-bit gamma function, since the
-        // difference between 10 and 12-bit is negligible for anything other
-        // than 12-bit content.
-        GLSL("vec3 lin = mix(color.rgb * vec3(1.0/4.5),                        \n"
-             "                pow((color.rgb + vec3(0.0993))*vec3(1.0/1.0993), \n"
-             "                    vec3(1.0/0.45)),                             \n"
-             "                lessThanEqual(vec3(0.08145), color.rgb));        \n");
+        // with Nb = OETF(1 - Kb), Pb = 1 - OETF(Kb), Nr = OETF(1 - Kr) and
+        // Pr = 1 - OETF(Kr), as per the BT.2020-2 specification, table 4.
+        // This is a non-linear transformation because (constant) luminance
+        // receives non-equal contributions from the three different channels.
+        GLSL("// constant luminance conversion                                         \n"
+             "color.br = color.br * mix(vec2(1.5819708492989484, 0.99382959526841756), \n"
+             "                          vec2(1.9403433056341009, 1.7182419845671139),  \n"
+             "                          lessThanEqual(color.br, vec2(0.0)))            \n"
+             "           + color.gg;                                                   \n");
+        // Expand channels to camera-linear light, through the BT.2020 gamma
+        // function with the exact alpha and beta of BT.2020-2, which its 10
+        // and 12-bit values approximate
+        GLSL("vec3 lin = mix(color.rgb * vec3(1.0/4.5),                                                 \n"
+             "                pow((color.rgb + vec3(0.09929682680944294))*vec3(1.0/1.0992968268094429), \n"
+             "                    vec3(1.0/0.45)),                                                      \n"
+             "                lessThanEqual(vec3(0.081242858298635133), color.rgb));                    \n");
         // Calculate the green channel from the expanded RYcB, and recompress to G'
         // The BT.2020 specification says Yc = 0.2627*R + 0.6780*G + 0.0593*B
-        GLSL("color.g = (lin.g - 0.2627*lin.r - 0.0593*lin.b)*1.0/0.6780;   \n"
-             "color.g = mix(color.g * 4.5,                                  \n"
-             "              1.0993 * pow(color.g, 0.45) - 0.0993,           \n"
-             "              0.0181 <= color.g);                             \n");
+        GLSL("color.g = (lin.g - 0.2627*lin.r - 0.0593*lin.b)*1.0/0.6780;                  \n"
+             "color.g = mix(color.g * 4.5,                                                 \n"
+             "              1.0992968268094429 * pow(color.g, 0.45) - 0.09929682680944294, \n"
+             "              0.018053968510807807 <= color.g);                              \n");
         break;
 
-    case PL_COLOR_SYSTEM_BT_2100_PQ:;
+    case PL_COLOR_SYSTEM_BT_2100_PQ: {
         // Conversion process from the spec:
         //
         // 1. L'M'S' = cmat * ICtCp
@@ -353,50 +520,39 @@ void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
         // from the color system decoding, so we have to partially undo our
         // work here even though we will end up linearizing later on anyway)
 
-        GLSL(// PQ EOTF
-             "color.rgb = pow(max(color.rgb, 0.0), vec3(1.0/%f));           \n"
-             "color.rgb = max(color.rgb - vec3(%f), 0.0)                    \n"
-             "             / (vec3(%f) - vec3(%f) * color.rgb);             \n"
-             "color.rgb = pow(color.rgb, vec3(1.0/%f));                     \n"
-             // LMS matrix
-             "color.rgb = mat3( 3.43661, -0.79133, -0.0259499,              \n"
-             "                 -2.50645,  1.98360, -0.0989137,              \n"
-             "                  0.06984, -0.192271, 1.12486) * color.rgb;   \n"
-             // PQ OETF
-             "color.rgb = pow(max(color.rgb, 0.0), vec3(%f));               \n"
-             "color.rgb = (vec3(%f) + vec3(%f) * color.rgb)                 \n"
-             "             / (vec3(1.0) + vec3(%f) * color.rgb);            \n"
-             "color.rgb = pow(color.rgb, vec3(%f));                         \n",
-             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1,
-             PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2);
+        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+        ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $pq_eotf(color.rgb);                                        \
+        /* LMS matrix */                                                        \
+        color.rgb = mat3( 3.4366066943330784,   -0.79132955559892875, -0.025949899690592673, \
+                         -2.5064521186562699,    1.9836004517922907,  -0.098913714711726442, \
+                          0.069845424323191471, -0.19227089619336198,  1.1248636144023191) * color.rgb; \
+        color.rgb = $pq_eotf_inv(color.rgb);
         break;
+    }
 
-    case PL_COLOR_SYSTEM_BT_2100_HLG:
-        GLSL(// HLG OETF^-1
-             "color.rgb = mix(vec3(4.0) * color.rgb * color.rgb,                \n"
-             "                exp((color.rgb - vec3(%f)) * vec3(1.0/%f))        \n"
-             "                    + vec3(%f),                                   \n"
-             "                lessThan(vec3(0.5), color.rgb));                  \n"
-             // LMS matrix
-             "color.rgb = mat3( 3.43661, -0.79133, -0.0259499,                  \n"
-             "                 -2.50645,  1.98360, -0.0989137,                  \n"
-             "                  0.06984, -0.192271, 1.12486) * color.rgb;       \n"
-            // HLG OETF
-             "color.rgb = mix(vec3(0.5) * sqrt(color.rgb),                      \n"
-             "                vec3(%f) * log(color.rgb - vec3(%f)) + vec3(%f),  \n"
-             "                lessThan(vec3(1.0), color.rgb));                  \n",
-             HLG_C, HLG_A, HLG_B,
-             HLG_A, HLG_B, HLG_C);
+    case PL_COLOR_SYSTEM_BT_2100_HLG: {
+        ident_t hlg_oetf_inv = sh_hlg_oetf_inv(sh, 3);
+        ident_t hlg_oetf = sh_hlg_oetf(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $hlg_oetf_inv(color.rgb);                                   \
+        /* LMS matrix */                                                        \
+        color.rgb = mat3( 3.4366066943330784,   -0.79132955559892875, -0.025949899690592673, \
+                         -2.5064521186562699,    1.9836004517922907,  -0.098913714711726442, \
+                          0.069845424323191471, -0.19227089619336198,  1.1248636144023191) * color.rgb; \
+        color.rgb = $hlg_oetf(color.rgb);
         break;
+    }
 
     case PL_COLOR_SYSTEM_DOLBYVISION:;
 #ifdef PL_HAVE_DOVI
         // Dolby Vision always outputs BT.2020-referred HPE LMS, so hard-code
         // the inverse LMS->RGB matrix corresponding to this color space.
         pl_matrix3x3 dovi_lms2rgb = {{
-            { 3.06441879, -2.16597676,  0.10155818},
-            {-0.65612108,  1.78554118, -0.12943749},
-            { 0.01736321, -0.04725154,  1.03004253},
+            { 3.064396767855625,    -2.165961226711146,     0.1015574148869036},
+            {-0.65613130540261551,   1.7855694129834121,   -0.12943951030147041},
+            { 0.017360633500538487, -0.047244531564539943,  1.0298894699757705},
         }};
 
         pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
@@ -405,20 +561,13 @@ void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
             .data = PL_TRANSPOSE_3X3(dovi_lms2rgb.m),
         });
 
-        // PQ EOTF
-        GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(1.0/%f));   \n"
-             "color.rgb = max(color.rgb - vec3(%f), 0.0)            \n"
-             "             / (vec3(%f) - vec3(%f) * color.rgb);     \n"
-             "color.rgb = pow(color.rgb, vec3(1.0/%f));             \n",
-             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1);
-        // LMS matrix
-        GLSL("color.rgb = "$" * color.rgb; \n", mat);
-        // PQ OETF
-        GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(%f));       \n"
-             "color.rgb = (vec3(%f) + vec3(%f) * color.rgb)         \n"
-             "             / (vec3(1.0) + vec3(%f) * color.rgb);    \n"
-             "color.rgb = pow(color.rgb, vec3(%f));                 \n",
-             PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2);
+        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+        ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $pq_eotf(color.rgb);                                        \
+        /* LMS matrix */                                                        \
+        color.rgb = $mat * color.rgb;                                           \
+        color.rgb = $pq_eotf_inv(color.rgb);
         break;
 #else
         SH_FAIL(sh, "libplacebo was compiled without support for dolbyvision reshaping");
@@ -459,8 +608,23 @@ void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
     GLSL("}\n");
 }
 
+void pl_shader_decode_color(pl_shader sh, struct pl_color_repr *repr,
+                            const struct pl_color_adjustment *params)
+{
+    pl_shader_decode_color_ex(sh, pl_color_decode_args(
+        .repr             = repr,
+        .color_adjustment = params,
+    ));
+}
+
 void pl_shader_encode_color(pl_shader sh, const struct pl_color_repr *repr)
 {
+    pl_shader_encode_color_ex(sh, pl_color_encode_args( .repr = repr ));
+}
+
+void pl_shader_encode_color_ex(pl_shader sh, const struct pl_color_encode_args *args)
+{
+    const struct pl_color_repr *repr = args->repr;
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
 
@@ -474,54 +638,47 @@ void pl_shader_encode_color(pl_shader sh, const struct pl_color_repr *repr)
     switch (repr->sys) {
     case PL_COLOR_SYSTEM_BT_2020_C:
         // Expand R'G'B' to RGB
-        GLSL("vec3 lin = mix(color.rgb * vec3(1.0/4.5),                        \n"
-             "                pow((color.rgb + vec3(0.0993))*vec3(1.0/1.0993), \n"
-             "                    vec3(1.0/0.45)),                             \n"
-             "                lessThanEqual(vec3(0.08145), color.rgb));        \n");
+        GLSL("vec3 lin = mix(color.rgb * vec3(1.0/4.5),                                                 \n"
+             "                pow((color.rgb + vec3(0.09929682680944294))*vec3(1.0/1.0992968268094429), \n"
+             "                    vec3(1.0/0.45)),                                                      \n"
+             "                lessThanEqual(vec3(0.081242858298635133), color.rgb));                    \n");
 
         // Compute Yc from RGB and compress to R'Y'cB'
-        GLSL("color.g = dot(vec3(0.2627, 0.6780, 0.0593), lin);     \n"
-             "color.g = mix(color.g * 4.5,                          \n"
-             "              1.0993 * pow(color.g, 0.45) - 0.0993,   \n"
-             "              0.0181 <= color.g);                     \n");
+        GLSL("color.g = dot(vec3(0.2627, 0.6780, 0.0593), lin);                            \n"
+             "color.g = mix(color.g * 4.5,                                                 \n"
+             "              1.0992968268094429 * pow(color.g, 0.45) - 0.09929682680944294, \n"
+             "              0.018053968510807807 <= color.g);                              \n");
 
         // Compute C'bc and C'rc into color.br
-        GLSL("color.br = color.br - color.gg;                       \n"
-             "color.br *= mix(vec2(1.0/1.5816, 1.0/0.9936),         \n"
-             "                vec2(1.0/1.9404, 1.0/1.7184),         \n"
-             "                lessThanEqual(color.br, vec2(0.0)));  \n");
+        GLSL("color.br = color.br - color.gg;                                        \n"
+             "color.br *= mix(vec2(1.0/1.5819708492989484, 1.0/0.99382959526841756), \n"
+             "                vec2(1.0/1.9403433056341009, 1.0/1.7182419845671139),  \n"
+             "                lessThanEqual(color.br, vec2(0.0)));                   \n");
         break;
 
-    case PL_COLOR_SYSTEM_BT_2100_PQ:;
-        GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(1.0/%f));           \n"
-             "color.rgb = max(color.rgb - vec3(%f), 0.0)                    \n"
-             "             / (vec3(%f) - vec3(%f) * color.rgb);             \n"
-             "color.rgb = pow(color.rgb, vec3(1.0/%f));                     \n"
-             "color.rgb = mat3(0.412109, 0.166748, 0.024170,                \n"
-             "                 0.523925, 0.720459, 0.075440,                \n"
-             "                 0.063965, 0.112793, 0.900394) * color.rgb;   \n"
-             "color.rgb = pow(color.rgb, vec3(%f));                         \n"
-             "color.rgb = (vec3(%f) + vec3(%f) * color.rgb)                 \n"
-             "             / (vec3(1.0) + vec3(%f) * color.rgb);            \n"
-             "color.rgb = pow(color.rgb, vec3(%f));                         \n",
-             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1,
-             PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2);
+    case PL_COLOR_SYSTEM_BT_2100_PQ: {
+        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+        ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $pq_eotf(color.rgb);                                        \
+        color.rgb = mat3(0.412109375,   0.166748046875, 0.024169921875,         \
+                         0.52392578125, 0.720458984375, 0.075439453125,         \
+                         0.06396484375, 0.11279296875,  0.900390625) * color.rgb; \
+        color.rgb = $pq_eotf_inv(color.rgb);
         break;
+    }
 
-    case PL_COLOR_SYSTEM_BT_2100_HLG:
-        GLSL("color.rgb = mix(vec3(4.0) * color.rgb * color.rgb,                \n"
-             "                exp((color.rgb - vec3(%f)) * vec3(1.0/%f))        \n"
-             "                    + vec3(%f),                                   \n"
-             "                lessThan(vec3(0.5), color.rgb));                  \n"
-             "color.rgb = mat3(0.412109, 0.166748, 0.024170,                    \n"
-             "                 0.523925, 0.720459, 0.075440,                    \n"
-             "                 0.063965, 0.112793, 0.900394) * color.rgb;       \n"
-             "color.rgb = mix(vec3(0.5) * sqrt(color.rgb),                      \n"
-             "                vec3(%f) * log(color.rgb - vec3(%f)) + vec3(%f),  \n"
-             "                lessThan(vec3(1.0), color.rgb));                  \n",
-             HLG_C, HLG_A, HLG_B,
-             HLG_A, HLG_B, HLG_C);
+    case PL_COLOR_SYSTEM_BT_2100_HLG: {
+        ident_t hlg_oetf_inv = sh_hlg_oetf_inv(sh, 3);
+        ident_t hlg_oetf = sh_hlg_oetf(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $hlg_oetf_inv(color.rgb);                                   \
+        color.rgb = mat3(0.412109375,   0.166748046875, 0.024169921875,         \
+                         0.52392578125, 0.720458984375, 0.075439453125,         \
+                         0.06396484375, 0.11279296875,  0.900390625) * color.rgb; \
+        color.rgb = $hlg_oetf(color.rgb);
         break;
+    }
 
     case PL_COLOR_SYSTEM_DOLBYVISION:
         SH_FAIL(sh, "Cannot un-apply dolbyvision yet (no inverse reshaping)!");
@@ -553,7 +710,9 @@ void pl_shader_encode_color(pl_shader sh, const struct pl_color_repr *repr)
 
     if (!skip) {
         struct pl_color_repr copy = *repr;
-        pl_transform3x3 tr = pl_color_repr_decode(&copy, NULL);
+        pl_transform3x3 tr = pl_color_repr_decode_ex(&copy, pl_color_repr_decode_params(
+            .primaries = args->primaries,
+        ));
         pl_transform3x3_invert(&tr);
 
         ident_t cmat = sh_var(sh, (struct pl_shader_var) {
@@ -572,12 +731,12 @@ void pl_shader_encode_color(pl_shader sh, const struct pl_color_repr *repr)
     GLSL("}\n");
 }
 
-static ident_t sh_luma_coeffs(pl_shader sh, const struct pl_color_space *csp)
+static ident_t sh_luma_coeffs(pl_shader sh, const struct pl_raw_primaries *prim)
 {
     pl_matrix3x3 rgb2xyz;
-    rgb2xyz = pl_get_rgb2xyz_matrix(pl_raw_primaries_get(csp->primaries));
+    rgb2xyz = pl_get_rgb2xyz_matrix(prim);
 
-    // FIXME: Cannot use `const vec3` due to glslang bug #2025
+    // Cannot use `const vec3` because SH_FLOAT might not be a compile-time constant
     ident_t coeffs = sh_fresh(sh, "luma_coeffs");
     GLSLH("#define "$" vec3("$", "$", "$") \n", coeffs,
           SH_FLOAT(rgb2xyz.m[1][0]), // RGB->Y vector
@@ -602,6 +761,8 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
         .out_min    = &csp_min,
         .out_max    = &csp_max,
     ));
+
+    csp_min = pl_signal_black(csp_min, PL_HDR_NORM);
 
     // Note that this clamp may technically violate the definition of
     // ITU-R BT.2100, which allows for sub-blacks and super-whites to be
@@ -655,31 +816,32 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
     case PL_COLOR_TRC_ST428:
         GLSL("color.rgb = vec3(52.37/48.0) * pow(color.rgb, vec3(2.6));\n");
         goto scale_out;
-    case PL_COLOR_TRC_PQ:
-        GLSL("color.rgb = pow(color.rgb, vec3(1.0/%f));         \n"
-             "color.rgb = max(color.rgb - vec3(%f), 0.0)        \n"
-             "             / (vec3(%f) - vec3(%f) * color.rgb); \n"
-             "color.rgb = pow(color.rgb, vec3(1.0/%f));         \n"
-             // PQ's output range is 0-10000, but we need it to be relative to
-             // to PL_COLOR_SDR_WHITE instead, so rescale
-             "color.rgb *= vec3(%f);                            \n",
-             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1, 10000.0 / PL_COLOR_SDR_WHITE);
+    case PL_COLOR_TRC_PQ: {
+        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+        // PQ's output range is 0-10000, but we need it to be relative to
+        // to PL_COLOR_SDR_WHITE instead, so rescale
+#pragma GLSL                                                                    \
+        color.rgb = $pq_eotf(color.rgb);                                        \
+        color.rgb *= ${const float: 10000.0 / PL_COLOR_SDR_WHITE};
         return;
+    }
     case PL_COLOR_TRC_HLG: {
-        const float y = 1.2f * powf(1.111f, log2f(csp_max / HLG_REF));
-        const float b = sqrtf(3 * powf(csp_min / csp_max, 1 / y));
+        const float y = hlg_system_gamma(csp_max);
+        const float b = hlg_black_lift(csp_min, csp_max, y);
+        ident_t hlg_oetf_inv = sh_hlg_oetf_inv(sh, 3);
         // OETF^-1
-        GLSL("color.rgb = "$" * color.rgb + vec3("$");                  \n"
-             "color.rgb = mix(vec3(4.0) * color.rgb * color.rgb,        \n"
-             "                exp((color.rgb - vec3(%f)) * vec3(1.0/%f))\n"
-             "                    + vec3(%f),                           \n"
-             "                lessThan(vec3(0.5), color.rgb));          \n",
-             SH_FLOAT(1 - b), SH_FLOAT(b),
-             HLG_C, HLG_A, HLG_B);
+#pragma GLSL                                                                    \
+        color.rgb = ${float: 1 - b} * color.rgb + ${float: b};                  \
+        color.rgb = $hlg_oetf_inv(color.rgb);
         // OOTF
         GLSL("color.rgb *= 1.0 / 12.0;                                      \n"
-             "color.rgb *= "$" * pow(max(dot("$", color.rgb), 0.0), "$");   \n",
-             SH_FLOAT(csp_max), sh_luma_coeffs(sh, csp), SH_FLOAT(y - 1));
+             "{                                                             \n"
+             "float luma = dot("$", color.rgb);                             \n"
+             "color.rgb *= luma > 0.0 ? "$" * pow(luma, "$") : 0.0;         \n"
+             "}                                                             \n",
+             sh_luma_coeffs(sh, pl_raw_primaries_get(csp->primaries)),
+             SH_FLOAT(csp_max),
+             SH_FLOAT(y - 1));
         return;
     }
     case PL_COLOR_TRC_V_LOG:
@@ -690,9 +852,11 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
              VLOG_D, VLOG_C, VLOG_B);
         return;
     case PL_COLOR_TRC_S_LOG1:
-        GLSL("color.rgb = pow(vec3(10.0), (color.rgb - vec3(%f)) * vec3(1.0/%f)) \n"
-             "            - vec3(%f);                                            \n",
-             SLOG_C, SLOG_A, SLOG_B);
+        GLSL("color.rgb = mix((color.rgb - vec3(%f)) * vec3(1.0/5.0),    \n"
+             "    pow(vec3(10.0), (color.rgb - vec3(%f)) * vec3(1.0/%f)) \n"
+             "        - vec3(%f),                                        \n"
+             "    lessThanEqual(vec3(%f), color.rgb));                   \n",
+             SLOG_Q, SLOG_C, SLOG_A, SLOG_B, SLOG_Q);
         return;
     case PL_COLOR_TRC_S_LOG2:
         GLSL("color.rgb = mix((color.rgb - vec3(%f)) * vec3(1.0/%f),      \n"
@@ -736,14 +900,15 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
         .out_max    = &csp_max,
     ));
 
+    csp_min = pl_signal_black(csp_min, PL_HDR_NORM);
+
     GLSL("// pl_shader_delinearize \n");
     if (pl_color_space_is_black_scaled(csp) &&
         csp->transfer != PL_COLOR_TRC_HLG &&
         (csp_max != 1 || csp_min != 0))
     {
-        GLSL("color.rgb = "$" * color.rgb + vec3("$"); \n",
-             SH_FLOAT(1 / (csp_max - csp_min)),
-             SH_FLOAT(-csp_min / (csp_max - csp_min)));
+        GLSL("color.rgb = "$" * (color.rgb - vec3("$")); \n",
+             SH_FLOAT(1 / (csp_max - csp_min)), SH_FLOAT(csp_min));
     }
 
     if (csp->transfer != PL_COLOR_TRC_SCRGB)
@@ -790,30 +955,32 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
     case PL_COLOR_TRC_PRO_PHOTO:
         GLSL("color.rgb = mix(color.rgb * vec3(16.0),                        \n"
              "                pow(color.rgb, vec3(1.0/1.8)),                 \n"
-             "                lessThanEqual(vec3(0.001953), color.rgb));     \n");
+             "                lessThanEqual(vec3(0.001953125), color.rgb));  \n");
         return;
-    case PL_COLOR_TRC_PQ:
-        GLSL("color.rgb *= vec3(1.0/%f);                         \n"
-             "color.rgb = pow(color.rgb, vec3(%f));              \n"
-             "color.rgb = (vec3(%f) + vec3(%f) * color.rgb)      \n"
-             "             / (vec3(1.0) + vec3(%f) * color.rgb); \n"
-             "color.rgb = pow(color.rgb, vec3(%f));              \n",
-             10000 / PL_COLOR_SDR_WHITE, PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2);
+    case PL_COLOR_TRC_PQ: {
+        ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb *= 1.0 / ${const float: 10000 / PL_COLOR_SDR_WHITE};          \
+        color.rgb = $pq_eotf_inv(color.rgb);
         return;
+    }
     case PL_COLOR_TRC_HLG: {
-        const float y = 1.2f * powf(1.111f, log2f(csp_max / HLG_REF));
-        const float b = sqrtf(3 * powf(csp_min / csp_max, 1 / y));
+        const float y = hlg_system_gamma(csp_max);
+        const float b = hlg_black_lift(csp_min, csp_max, y);
         // OOTF^-1
         GLSL("color.rgb *= 1.0 / "$";                                       \n"
-             "color.rgb *= 12.0 * pow(max(1e-6, dot("$", color.rgb)), "$"); \n",
-             SH_FLOAT(csp_max), sh_luma_coeffs(sh, csp), SH_FLOAT((1 - y) / y));
+             "{                                                             \n"
+             "float luma = dot("$", color.rgb);                             \n"
+             "color.rgb *= luma > 0.0 ? 12.0 * pow(luma, "$") : 0.0;        \n"
+             "}                                                             \n",
+             SH_FLOAT(csp_max),
+             sh_luma_coeffs(sh, pl_raw_primaries_get(csp->primaries)),
+             SH_FLOAT((1 - y) / y));
         // OETF
-        GLSL("color.rgb = mix(vec3(0.5) * sqrt(color.rgb),                      \n"
-             "                vec3(%f) * log(color.rgb - vec3(%f)) + vec3(%f),  \n"
-             "                lessThan(vec3(1.0), color.rgb));                  \n"
-             "color.rgb = "$" * color.rgb + vec3("$");                          \n",
-             HLG_A, HLG_B, HLG_C,
-             SH_FLOAT(1 / (1 - b)), SH_FLOAT(-b / (1 - b)));
+        ident_t hlg_oetf = sh_hlg_oetf(sh, 3);
+#pragma GLSL                                                                    \
+        color.rgb = $hlg_oetf(color.rgb);                                       \
+        color.rgb = ${float: 1 / (1 - b)} * color.rgb + ${float: -b / (1 - b)};
         return;
     }
     case PL_COLOR_TRC_V_LOG:
@@ -824,8 +991,10 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
              VLOG_C / M_LN10, VLOG_B, VLOG_D);
         return;
     case PL_COLOR_TRC_S_LOG1:
-        GLSL("color.rgb = vec3(%f) * log(color.rgb + vec3(%f)) + vec3(%f);\n",
-             SLOG_A / M_LN10, SLOG_B, SLOG_C);
+        GLSL("color.rgb = mix(vec3(5.0) * color.rgb + vec3(%f),                \n"
+             "                vec3(%f) * log(color.rgb + vec3(%f)) + vec3(%f), \n"
+             "                lessThanEqual(vec3(0.0), color.rgb));            \n",
+             SLOG_Q, SLOG_A / M_LN10, SLOG_B, SLOG_C);
         return;
     case PL_COLOR_TRC_S_LOG2:
         GLSL("color.rgb = mix(vec3(%f) * color.rgb + vec3(%f),                \n"
@@ -862,13 +1031,19 @@ void pl_shader_sigmoidize(pl_shader sh, const struct pl_sigmoid_params *params)
     float offset = 1.0 / (1 + expf(slope * center));
     float scale  = 1.0 / (1 + expf(slope * (center - 1))) - offset;
 
+    // Use a logit transform with an offset bias. This is algebraically
+    // equivalent to the center-based form, but is more numerically stable and
+    // avoids the less robust log(1/x - 1).
     GLSL("// pl_shader_sigmoidize                                 \n"
+         "{                                                       \n"
          "color.rgb = clamp(color.rgb, 0.0, 1.0);                 \n"
-         "color.rgb = vec3("$") - vec3("$") *                     \n"
-         "    log(vec3(1.0) / (color.rgb * vec3("$") + vec3("$")) \n"
-         "        - vec3(1.0));                                   \n",
-         SH_FLOAT(center), SH_FLOAT(1.0 / slope),
-         SH_FLOAT(scale), SH_FLOAT(offset));
+         "vec3 sig = color.rgb * vec3("$") + vec3("$");           \n"
+         "color.rgb = (log(sig / (1.0 - sig))                     \n"
+         "             - log("$" / (1.0 - "$"))) * vec3("$");     \n"
+         "}                                                       \n",
+         SH_FLOAT(scale), SH_FLOAT(offset),
+         SH_FLOAT(offset), SH_FLOAT(offset),
+         SH_FLOAT(1.0 / slope));
 }
 
 void pl_shader_unsigmoidize(pl_shader sh, const struct pl_sigmoid_params *params)
@@ -884,17 +1059,48 @@ void pl_shader_unsigmoidize(pl_shader sh, const struct pl_sigmoid_params *params
     float scale  = 1.0 / (1 + expf(slope * (center - 1))) - offset;
 
     GLSL("// pl_shader_unsigmoidize                                 \n"
-         "color.rgb = clamp(color.rgb, 0.0, 1.0);                    \n"
-         "color.rgb = vec3("$") /                                    \n"
-         "    (vec3(1.0) + exp(vec3("$") * (vec3("$") - color.rgb))) \n"
-         "    - vec3("$");                                           \n",
-         SH_FLOAT(1.0 / scale),
-         SH_FLOAT(slope), SH_FLOAT(center),
-         SH_FLOAT(offset / scale));
+         "{                                                         \n"
+         "color.rgb = clamp(color.rgb, 0.0, 1.0);                   \n"
+         "float bias = log("$" / (1.0 - "$"));                      \n"
+         "color.rgb = (vec3(1.0) / (vec3(1.0) +                     \n"
+         "                exp(-(color.rgb * vec3("$") + bias)))     \n"
+         "             - 1.0 / (1.0 + exp(-bias))) * vec3("$");     \n"
+         "}                                                         \n",
+         SH_FLOAT(offset), SH_FLOAT(offset),
+         SH_FLOAT(slope),
+         SH_FLOAT(1.0 / scale));
 }
 
 const struct pl_peak_detect_params pl_peak_detect_default_params = { PL_PEAK_DETECT_DEFAULTS };
 const struct pl_peak_detect_params pl_peak_detect_high_quality_params = { PL_PEAK_DETECT_HQ_DEFAULTS };
+
+// Decide whether to use the mastering space for tone mapping.
+static bool use_mastering_space(const struct pl_color_space *csp,
+                                pl_matrix3x3 *out_mat)
+{
+    const struct pl_raw_primaries *cont = pl_raw_primaries_get(csp->primaries);
+    const struct pl_raw_primaries *mast = &csp->hdr.prim;
+    if (!pl_primaries_valid(mast) || pl_raw_primaries_equal(mast, cont))
+        return false;
+    // The mastering gamut must lie within the container.
+    const pl_matrix3x3 m2c = pl_get_color_mapping_matrix(mast, cont,
+                                        PL_INTENT_RELATIVE_COLORIMETRIC);
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            if (m2c.m[i][j] < -0.01f)
+                return false;
+        }
+    }
+    if (out_mat) {
+        // Relative colorimetric, so equal channels mean display-neutral.
+        // The adaptation for non-D65 mastering whites cancels against the
+        // D65 normalization in `pl_ipt_rgb2lms`, preserving absolute
+        // colorimetry end to end.
+        *out_mat = pl_get_color_mapping_matrix(cont, mast,
+                                               PL_INTENT_RELATIVE_COLORIMETRIC);
+    }
+    return true;
+}
 
 static bool peak_detect_params_eq(const struct pl_peak_detect_params *a,
                                   const struct pl_peak_detect_params *b)
@@ -919,6 +1125,11 @@ enum {
     PQ_BITS     = 14,
     PQ_MAX      = (1 << PQ_BITS) - 1,
 
+    // Fixed-point bits for the linear-light scene average accumulator.
+    // 16 bits is safe for frames up to 16K x 8K with 16x16 workgroups.
+    LIN_BITS    = 16,
+    LIN_MAX     = (1 << LIN_BITS) - 1,
+
     // How many bits to use for the histogram. We bias the histogram down
     // by half the PQ range (~90 nits), effectively clumping the SDR part
     // of the image into a single histogram bin.
@@ -938,6 +1149,8 @@ struct peak_buf_data {
     unsigned frame_wg_active[SLICES];// number of active (nonzero) work groups
     unsigned frame_sum_pq[SLICES];   // sum of PQ Y values over all WGs (PQ_BITS)
     unsigned frame_max_pq[SLICES];   // maximum PQ Y value among these WGs (PQ_BITS)
+    unsigned frame_sum_lin[SLICES];  // sum of linear maxRGB means (LIN_BITS)
+    unsigned frame_max_rgb[SLICES];  // maximum linear maxRGB (LIN_BITS)
     unsigned frame_hist[SLICES][HIST_BINS]; // always allocated, conditionally used
 };
 
@@ -961,6 +1174,8 @@ static const struct pl_buffer_var peak_buf_vars[] = {
     VAR(frame_wg_active),
     VAR(frame_sum_pq),
     VAR(frame_max_pq),
+    VAR(frame_sum_lin),
+    VAR(frame_max_rgb),
     VAR(frame_hist),
 #undef VAR
 };
@@ -969,6 +1184,7 @@ struct sh_color_map_obj {
     // Tone map state
     struct {
         struct pl_tone_map_params params;
+        float exposure;                     // last dynamic-target exposure
         pl_shader_obj lut;
     } tone;
 
@@ -984,6 +1200,12 @@ struct sh_color_map_obj {
         pl_buf readback;                        // readback buffer (fallback)
         float avg_pq;                           // current (smoothed) values
         float max_pq;
+        float scene_avg_pq;                     // scene average light level
+                                                // (mean of linear maxRGB),
+                                                // stored as PQ of the mean
+        float scene_max_pq;                     // scene peak light level in PQ
+                                                // (maximum of maxRGB), in PQ
+        float max_y_pq;                         // maximum PQ luminance
     } peak;
 };
 
@@ -1017,12 +1239,9 @@ static inline float iir_coeff(float rate)
     return 1.0f - expf(-1.0f / rate);
 }
 
-static float measure_peak(const struct peak_buf_data *data, float percentile)
+static float measure_peak(const struct peak_buf_data *data, float percentile,
+                          float frame_max)
 {
-    unsigned frame_max_pq = data->frame_max_pq[0];
-    for (int k = 1; k < SLICES; k++)
-        frame_max_pq = PL_MAX(frame_max_pq, data->frame_max_pq[k]);
-    const float frame_max = (float) frame_max_pq / PQ_MAX;
     if (percentile <= 0 || percentile >= 100)
         return frame_max;
     unsigned total_pixels = 0;
@@ -1056,7 +1275,7 @@ static float measure_peak(const struct peak_buf_data *data, float percentile)
         const float pq_low  = (float) HIST_PQ(i)     / PQ_MAX;
         float pq_high       = (float) HIST_PQ(i + 1) / PQ_MAX;
         if (count_high > total_pixels) // special case for last histogram bin
-            pq_high = frame_max;
+            pq_high = fmaxf(frame_max, pq_low);
 
         // Position of `target_pixel` inside this bin, assumes pixels are
         // equidistributed inside a histogram bin
@@ -1106,25 +1325,41 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
         return;
     }
 
-    uint64_t frame_sum_pq = 0u, frame_wg_count = 0u, frame_wg_active = 0u;
+    uint64_t frame_sum_pq = 0u, frame_sum_lin = 0u,
+             frame_wg_count = 0u, frame_wg_active = 0u;
+    unsigned frame_max_rgb = 0u;
     for (int k = 0; k < SLICES; k++) {
         frame_sum_pq    += data.frame_sum_pq[k];
+        frame_sum_lin   += data.frame_sum_lin[k];
+        frame_max_rgb    = PL_MAX(frame_max_rgb, data.frame_max_rgb[k]);
         frame_wg_count  += data.frame_wg_count[k];
         frame_wg_active += data.frame_wg_active[k];
     }
-    float avg_pq, max_pq;
+    float avg_pq, max_pq, scene_avg_pq, scene_max_pq, max_y_pq;
     if (frame_wg_active) {
+        unsigned frame_max_y = data.frame_max_pq[0];
+        for (int k = 1; k < SLICES; k++)
+            frame_max_y = PL_MAX(frame_max_y, data.frame_max_pq[k]);
+        max_y_pq = (float) frame_max_y / PQ_MAX;
+        scene_avg_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10000.0f *
+                                      frame_sum_lin / (frame_wg_active * (float) LIN_MAX));
         avg_pq = (float) frame_sum_pq / (frame_wg_active * PQ_MAX);
-        max_pq = measure_peak(&data, params->percentile);
+        max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10000.0f *
+                                frame_max_rgb / (float) LIN_MAX);
+        max_pq = measure_peak(&data, params->percentile, max_pq);
+        scene_max_pq = max_pq;
     } else {
         // Solid black frame
-        avg_pq = max_pq = PL_COLOR_HDR_BLACK;
+        avg_pq = max_pq = scene_avg_pq = scene_max_pq = max_y_pq = PL_COLOR_HDR_BLACK;
     }
 
     if (!obj->peak.avg_pq) {
         // Set the initial value accordingly if it contains no data
         obj->peak.avg_pq = avg_pq;
         obj->peak.max_pq = max_pq;
+        obj->peak.scene_avg_pq = scene_avg_pq;
+        obj->peak.scene_max_pq = scene_max_pq;
+        obj->peak.max_y_pq = max_y_pq;
     } else {
         // Ignore small deviations from existing peak (rounding error)
         static const float epsilon = 1.0f / PQ_MAX;
@@ -1132,12 +1367,21 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
             avg_pq = obj->peak.avg_pq;
         if (fabsf(max_pq - obj->peak.max_pq) < epsilon)
             max_pq = obj->peak.max_pq;
+        if (fabsf(scene_avg_pq - obj->peak.scene_avg_pq) < epsilon)
+            scene_avg_pq = obj->peak.scene_avg_pq;
+        if (fabsf(scene_max_pq - obj->peak.scene_max_pq) < epsilon)
+            scene_max_pq = obj->peak.scene_max_pq;
+        if (fabsf(max_y_pq - obj->peak.max_y_pq) < epsilon)
+            max_y_pq = obj->peak.max_y_pq;
     }
 
     // Use an IIR low-pass filter to smooth out the detected values
     const float coeff = iir_coeff(params->smoothing_period);
     obj->peak.avg_pq += coeff * (avg_pq - obj->peak.avg_pq);
     obj->peak.max_pq += coeff * (max_pq - obj->peak.max_pq);
+    obj->peak.scene_avg_pq += coeff * (scene_avg_pq - obj->peak.scene_avg_pq);
+    obj->peak.scene_max_pq += coeff * (scene_max_pq - obj->peak.scene_max_pq);
+    obj->peak.max_y_pq += coeff * (max_y_pq - obj->peak.max_y_pq);
 
     // Scene change hysteresis
     if (params->scene_threshold_low > 0 && params->scene_threshold_high > 0) {
@@ -1149,6 +1393,11 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
         const float mix_coeff = pl_smoothstep(thresh_low, thresh_high, delta);
         obj->peak.avg_pq = PL_MIX(obj->peak.avg_pq, avg_pq, mix_coeff);
         obj->peak.max_pq = PL_MIX(obj->peak.max_pq, max_pq, mix_coeff);
+        obj->peak.scene_avg_pq = PL_MIX(obj->peak.scene_avg_pq, scene_avg_pq,
+                                        mix_coeff);
+        obj->peak.scene_max_pq = PL_MIX(obj->peak.scene_max_pq, scene_max_pq,
+                                        mix_coeff);
+        obj->peak.max_y_pq = PL_MIX(obj->peak.max_y_pq, max_y_pq, mix_coeff);
     }
 }
 
@@ -1169,7 +1418,7 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
     }
 
     const bool use_histogram = params->percentile > 0 && params->percentile < 100;
-    size_t shmem_req = 3 * sizeof(uint32_t);
+    size_t shmem_req = 5 * sizeof(uint32_t);
     if (use_histogram)
         shmem_req += sizeof(uint32_t[HIST_BINS]);
 
@@ -1246,8 +1495,11 @@ retry_ssbo:
     ident_t wg_sum   = sh_fresh(sh, "wg_sum"),
             wg_max   = sh_fresh(sh, "wg_max"),
             wg_black = sh_fresh(sh, "wg_black"),
+            wg_lin   = sh_fresh(sh, "wg_lin"),
+            wg_rgb   = sh_fresh(sh, "wg_rgb"),
             wg_hist  = NULL_IDENT;
-    GLSLH("shared uint "$", "$", "$"; \n", wg_sum, wg_max, wg_black);
+    GLSLH("shared uint "$", "$", "$", "$", "$"; \n",
+          wg_sum, wg_max, wg_black, wg_lin, wg_rgb);
     if (use_histogram) {
         wg_hist = sh_fresh(sh, "wg_hist");
         GLSLH("shared uint "$"[%u]; \n", wg_hist, HIST_BINS);
@@ -1262,7 +1514,8 @@ retry_ssbo:
     const uint slice = wg_idx % ${const uint: SLICES};                          \
     const uint hist_base = slice * ${const uint: HIST_BINS};                    \
     const vec4 color_orig = color;                                              \
-    $wg_sum = $wg_max = $wg_black = 0u;                                         \
+    if (local_idx == 0u)                                                        \
+        $wg_sum = $wg_max = $wg_black = $wg_lin = $wg_rgb = 0u;                 \
     @if (use_histogram) {                                                       \
         for (uint i = local_idx; i < ${const uint: HIST_BINS}; i += wg_size)    \
             $wg_hist[i] = 0u;                                                   \
@@ -1273,24 +1526,36 @@ retry_ssbo:
     pl_color_space_infer(&csp);
     pl_shader_linearize(sh, &csp);
 
+    pl_matrix3x3 space_mat;
+    const struct pl_raw_primaries *space = pl_raw_primaries_get(csp.primaries);
+    if (use_mastering_space(&csp, &space_mat)) {
+        space = &csp.hdr.prim;
+        GLSL("color.rgb = "$" * color.rgb; \n", SH_MAT3(space_mat));
+    }
+
     bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
     const float cutoff = fmaxf(params->black_cutoff, 0.0f) * 1e-2f;
+    ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 1);
 #pragma GLSL /* Measure luminance as N-bit PQ */                                \
-    float luma = dot(${sh_luma_coeffs(sh, &csp)}, color.rgb);                   \
+    float luma = dot(${sh_luma_coeffs(sh, space)}, color.rgb);                  \
     luma *= ${const float: PL_COLOR_SDR_WHITE / 10000.0};                       \
-    luma = pow(clamp(luma, 0.0, 1.0), ${const float: PQ_M1});                   \
-    luma = (${const float: PQ_C1} + ${const float: PQ_C2} * luma) /             \
-           (1.0 + ${const float: PQ_C3} * luma);                                \
-    luma = pow(luma, ${const float: PQ_M2});                                    \
+    float mrgb = clamp(${const float: PL_COLOR_SDR_WHITE / 10000.0} *           \
+        max(color.r, max(color.g, color.b)), 0.0, 1.0);                         \
+    uint m_lin = uint(${const float: LIN_MAX} * mrgb);                          \
+    luma = $pq_eotf_inv(clamp(luma, 0.0, 1.0));                                 \
     @if (cutoff)                                                                \
         luma *= smoothstep(0.0, ${float: cutoff}, luma);                        \
     uint y_pq = uint(${const float: PQ_MAX} * luma);                            \
                                                                                 \
     /* Update the work group's shared atomics */                                \
     @if (use_histogram) {                                                       \
-        int bin = int(y_pq) >> ${const int: PQ_BITS - HIST_BITS};               \
+        float mpq = $pq_eotf_inv(mrgb);                                         \
+        int bin = int(${const float: PQ_MAX} * mpq) >>                          \
+                  ${const int: PQ_BITS - HIST_BITS};                            \
         bin -= ${const int: HIST_BIAS};                                         \
         bin = clamp(bin, 0, ${const int: HIST_BINS - 1});                       \
+        @if (cutoff)                                                            \
+            bin = y_pq == 0u ? 0 : bin;                                         \
         @if (has_subgroups) {                                                   \
             /* Optimize for the very common case of identical histogram bins */ \
             if (subgroupAllEqual(bin)) {                                        \
@@ -1307,17 +1572,23 @@ retry_ssbo:
     @if (has_subgroups) {                                                       \
         uint group_sum = subgroupAdd(y_pq);                                     \
         uint group_max = subgroupMax(y_pq);                                     \
+        uint group_lin = subgroupAdd(m_lin);                                    \
+        uint group_rgb = subgroupMax(m_lin);                                    \
         @if (cutoff)                                                            \
             uvec4 b = subgroupBallot(y_pq == 0u);                               \
         if (subgroupElect()) {                                                  \
             atomicAdd($wg_sum, group_sum);                                      \
             atomicMax($wg_max, group_max);                                      \
+            atomicAdd($wg_lin, group_lin);                                      \
+            atomicMax($wg_rgb, group_rgb);                                      \
             @if (cutoff)                                                        \
                 atomicAdd($wg_black, subgroupBallotBitCount(b));                \
         }                                                                       \
     @} else {                                                                   \
         atomicAdd($wg_sum, y_pq);                                               \
         atomicMax($wg_max, y_pq);                                               \
+        atomicAdd($wg_lin, m_lin);                                              \
+        atomicMax($wg_rgb, m_lin);                                              \
         @if (cutoff) {                                                          \
             if (y_pq == 0u)                                                     \
                 atomicAdd($wg_black, 1u);                                       \
@@ -1342,7 +1613,9 @@ retry_ssbo:
         atomicAdd(frame_wg_active[slice], min(num, 1u));                        \
         if (num > 0u) {                                                         \
             atomicAdd(frame_sum_pq[slice], $wg_sum / num);                      \
+            atomicAdd(frame_sum_lin[slice], $wg_lin / num);                     \
             atomicMax(frame_max_pq[slice], $wg_max);                            \
+            atomicMax(frame_max_rgb[slice], $wg_rgb);                           \
         }                                                                       \
     }                                                                           \
     color = color_orig;                                                         \
@@ -1354,25 +1627,38 @@ retry_ssbo:
 bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
                                   struct pl_hdr_metadata *out)
 {
-    if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
+    struct sh_color_map_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_COLOR_MAP,
+                                                 struct sh_color_map_obj);
+    if (!obj)
         return false;
 
-    struct sh_color_map_obj *obj = state->priv;
     update_peak_buf(state->gpu, obj, false);
     if (!obj->peak.avg_pq)
         return false;
 
-    out->max_pq_y = obj->peak.max_pq;
-    out->avg_pq_y = obj->peak.avg_pq;
+    const float scene_avg = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
+                                           obj->peak.scene_avg_pq);
+    const float scene_max = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
+                                           obj->peak.scene_max_pq);
+    // peak.max_y_pq is not percentile-bounded, so fallback to maxRGB in case
+    // it has some bogus value, it should be strictly <= maxRGB.
+    // TODO: Resolve this maxRGB vs maxY discrepancy, DV L1 metadata is based on
+    // maxRGB, not maxY. HDR10+ though is maxY. Our API exposes maxY.
+    out->max_pq_y  = PL_MIN(obj->peak.max_y_pq, obj->peak.max_pq);
+    out->avg_pq_y  = obj->peak.avg_pq;
+    out->scene_avg = scene_avg;
+    for (int i = 0; i < PL_ARRAY_SIZE(out->scene_max); i++)
+        out->scene_max[i] = scene_max;
     return true;
 }
 
 void pl_reset_detected_peak(pl_shader_obj state)
 {
-    if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
+    struct sh_color_map_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_COLOR_MAP,
+                                                 struct sh_color_map_obj);
+    if (!obj)
         return;
 
-    struct sh_color_map_obj *obj = state->priv;
     pl_buf readback = obj->peak.readback;
     pl_buf_destroy(state->gpu, &obj->peak.buf);
     memset(&obj->peak, 0, sizeof(obj->peak));
@@ -1386,20 +1672,18 @@ void pl_shader_extract_features(pl_shader sh, struct pl_color_space csp)
 
     sh_describe(sh, "feature extraction");
     pl_shader_linearize(sh, &csp);
-    GLSL("// pl_shader_extract_features             \n"
-         "{                                         \n"
-         "vec3 lms = %f * "$" * color.rgb;          \n"
-         "lms = pow(max(lms, 0.0), vec3(%f));       \n"
-         "lms = (vec3(%f) + %f * lms)               \n"
-         "        / (vec3(1.0) + %f * lms);         \n"
-         "lms = pow(lms, vec3(%f));                 \n"
-         "float I = dot(vec3(%f, %f, %f), lms);     \n"
-         "color = vec4(I, 0.0, 0.0, 1.0);           \n"
-         "}                                         \n",
-         PL_COLOR_SDR_WHITE / 10000,
-         SH_MAT3(pl_ipt_rgb2lms(pl_raw_primaries_get(csp.primaries))),
-         PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2,
-         pl_ipt_lms2ipt.m[0][0], pl_ipt_lms2ipt.m[0][1], pl_ipt_lms2ipt.m[0][2]);
+    ident_t rgb2lms = SH_MAT3(pl_ipt_rgb2lms(pl_raw_primaries_get(csp.primaries)));
+    ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL /* pl_shader_extract_features */                                   \
+    {                                                                           \
+    vec3 lms = ${const float: PL_COLOR_SDR_WHITE / 10000} * $rgb2lms            \
+               * color.rgb;                                                     \
+    lms = $pq_eotf_inv(lms);                                                    \
+    float I = dot(vec3(${const float: pl_ipt_lms2ipt.m[0][0]},                  \
+                       ${const float: pl_ipt_lms2ipt.m[0][1]},                  \
+                       ${const float: pl_ipt_lms2ipt.m[0][2]}), lms);           \
+    color.rgb = vec3(I, 0.0, 0.0);                                              \
+    }
 }
 
 const struct pl_color_map_params pl_color_map_default_params = { PL_COLOR_MAP_DEFAULTS };
@@ -1421,10 +1705,20 @@ static ident_t rect_pos(pl_shader sh, pl_rect2df rc)
 }
 
 static void visualize_tone_map(pl_shader sh, pl_rect2df rc, float alpha,
-                               const struct pl_tone_map_params *params)
+                               const struct pl_tone_map_params *params,
+                               float exposure)
 {
     pl_assert(params->input_scaling  == PL_HDR_PQ);
     pl_assert(params->output_scaling == PL_HDR_PQ);
+
+    // The exposure of the dynamic target applies after the curve, which maps
+    // into a virtual range. Draw both as the display receives them.
+    const float out_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, exposure *
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, params->output_min));
+    const float out_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, exposure *
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, params->output_max));
+    ident_t pq_eotf = sh_pq_eotf(sh, 1);
+    ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 1);
 
     GLSL("// Visualize tone mapping                 \n"
          "{                                         \n"
@@ -1439,7 +1733,7 @@ static void visualize_tone_map(pl_shader sh, pl_rect2df rc, float alpha,
          "float ymax = "$";                         \n"
          "float alpha = 0.8 * "$";                  \n"
          "vec3 viz = color.rgb;                     \n"
-         "float vv = tone_map(pos.x);               \n"
+         "float vv = "$"("$" * "$"(tone_map(pos.x))); \n"
          // Color based on region
          "if (pos.x < xmin || pos.x > xmax) {       \n" // outside source
          "} else if (pos.y < ymin || pos.y > ymax) {\n" // outside target
@@ -1476,9 +1770,10 @@ static void visualize_tone_map(pl_shader sh, pl_rect2df rc, float alpha,
          SH_FLOAT_DYN(params->input_min),
          SH_FLOAT_DYN(params->input_max),
          SH_FLOAT_DYN(params->input_avg),
-         SH_FLOAT(params->output_min),
-         SH_FLOAT_DYN(params->output_max),
-         SH_FLOAT_DYN(alpha));
+         SH_FLOAT_DYN(out_min),
+         SH_FLOAT_DYN(out_max),
+         SH_FLOAT_DYN(alpha),
+         pq_eotf_inv, SH_FLOAT_DYN(exposure), pq_eotf);
 }
 
 static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
@@ -1488,6 +1783,7 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
     ident_t ipt2lms = SH_MAT3(pl_ipt_ipt2lms);
     ident_t lms2rgb_src = SH_MAT3(pl_ipt_lms2rgb(&params->input_gamut));
     ident_t lms2rgb_dst = SH_MAT3(pl_ipt_lms2rgb(&params->output_gamut));
+    ident_t pq_eotf = sh_pq_eotf(sh, 3);
 
     GLSL("// Visualize gamut mapping                            \n"
          "vec2 pos = "$";                                       \n"
@@ -1514,10 +1810,7 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
          "ipt = base + rot1 * rot2 * dir;                       \n"
          // Convert back to RGB (for gamut boundary testing)
          "lmspq = "$" * ipt;                                    \n"
-         "lms = pow(max(lmspq, 0.0), vec3(1.0/%f));             \n"
-         "lms = max(lms - vec3(%f), 0.0)                        \n"
-         "             / (vec3(%f) - %f * lms);                 \n"
-         "lms = pow(lms, vec3(1.0/%f));                         \n"
+         "lms = "$"(lmspq);                                     \n"
          "lms *= %f;                                            \n"
          // Check against src/dst gamut boundaries
          "vec3 rgbsrc = "$" * lms;                              \n"
@@ -1571,12 +1864,56 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
          SH_FLOAT(pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, params->max_luma)),
          SH_FLOAT_DYN(hue), SH_FLOAT_DYN(theta),
          ipt2lms,
-         PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1,
+         pq_eotf,
          10000 / PL_COLOR_SDR_WHITE,
          lms2rgb_src,
          lms2rgb_dst,
          0.5f / M_PI,
          lut);
+}
+
+static void ipt_convert(pl_shader sh, ident_t rgb2lms, ident_t lms2ipt,
+                        bool declare)
+{
+    ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+#pragma GLSL                                                                    \
+    @if (declare)                                                               \
+        vec3 lms, lmspq, ipt;                                                   \
+    lms = $rgb2lms * color.rgb;                                                 \
+    lmspq = $pq_eotf_inv(${const float: PL_COLOR_SDR_WHITE / 10000} * lms);     \
+    ipt = $lms2ipt * lmspq;
+}
+
+static void sample_feature_map(pl_shader sh, pl_tex feature_map)
+{
+    ident_t pos, pt;
+    ident_t lowres = sh_bind(sh, feature_map, PL_TEX_ADDRESS_CLAMP,
+                             PL_TEX_SAMPLE_LINEAR, "feature_map",
+                             NULL, &pos, &pt);
+    GLSL("vec2 lpos  = "$";                                 \n"
+         "vec2 lpt   = "$";                                 \n"
+         "vec2 lsize = vec2("$");                           \n"
+         "vec2 fpos  = fract(lpos * lsize + vec2(0.5));     \n"
+         "vec2 fpos2 = fpos * fpos;                         \n"
+         "vec2 inv   = vec2(1.0) - fpos;                    \n"
+         "vec2 inv2  = inv * inv;                           \n"
+         "vec2 w0 = 1.0/6.0 * inv2 * inv;                   \n"
+         "vec2 w1 = 2.0/3.0 - 0.5 * fpos2 * (2.0 - fpos);   \n"
+         "vec2 w2 = 2.0/3.0 - 0.5 * inv2  * (2.0 - inv);    \n"
+         "vec2 w3 = 1.0/6.0 * fpos2 * fpos;                 \n"
+         "vec4 g = vec4(w0 + w1, w2 + w3);                  \n"
+         "vec4 h = vec4(w1, w3) / g + inv.xyxy;             \n"
+         "h.xy -= vec2(2.0);                                \n"
+         "vec4 p = lpos.xyxy + lpt.xyxy * h;                \n"
+         "float l00 = textureLod("$", p.xy, 0.0).r;         \n"
+         "float l01 = textureLod("$", p.xw, 0.0).r;         \n"
+         "float l0 = mix(l01, l00, g.y);                    \n"
+         "float l10 = textureLod("$", p.zy, 0.0).r;         \n"
+         "float l11 = textureLod("$", p.zw, 0.0).r;         \n"
+         "float l1 = mix(l11, l10, g.y);                    \n"
+         "float luma = mix(l1, l0, g.x);                    \n",
+         pos, pt, sh_tex_size(sh, lowres),
+         lowres, lowres, lowres, lowres);
 }
 
 static void fill_tone_lut(void *data, const struct sh_lut_params *params)
@@ -1591,16 +1928,32 @@ static void fill_gamut_lut(void *data, const struct sh_lut_params *params)
     const int lut_size = params->width * params->height * params->depth;
     void *tmp = pl_alloc(NULL, lut_size * sizeof(float) * lut_params->lut_stride);
     pl_gamut_map_generate(tmp, lut_params);
+    pl_assert(lut_params->lut_stride == 3);
+    pl_assert(params->comps == 4);
+
+    if (params->fmt->type == PL_FMT_FLOAT) {
+        const float *in = tmp;
+        float *out = data;
+        for (int i = 0; i < lut_size; i++) {
+            out[0] = in[0];
+            out[1] = in[1] + 32768.0f / UINT16_MAX;
+            out[2] = in[2] + 32768.0f / UINT16_MAX;
+            out[3] = 0.0f;
+            in  += 3;
+            out += 4;
+        }
+        pl_free(tmp);
+        return;
+    }
 
     // Convert to 16-bit unsigned integer for GPU texture
     const float *in = tmp;
     uint16_t *out = data;
-    pl_assert(lut_params->lut_stride == 3);
-    pl_assert(params->comps == 4);
     for (int i = 0; i < lut_size; i++) {
-        out[0] = roundf(in[0] * UINT16_MAX);
-        out[1] = roundf(in[1] * UINT16_MAX + (UINT16_MAX >> 1));
-        out[2] = roundf(in[2] * UINT16_MAX + (UINT16_MAX >> 1));
+        out[0] = PL_CLAMP(roundf(in[0] * UINT16_MAX), 0, UINT16_MAX);
+        out[1] = PL_CLAMP(roundf(in[1] * UINT16_MAX + 32768), 0, UINT16_MAX);
+        out[2] = PL_CLAMP(roundf(in[2] * UINT16_MAX + 32768), 0, UINT16_MAX);
+        out[3] = 0;
         in  += 3;
         out += 4;
     }
@@ -1617,7 +1970,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     struct pl_color_space src = args->src, dst = args->dst;
     struct sh_color_map_obj *obj = NULL;
     if (args->state) {
-        pl_get_detected_hdr_metadata(*args->state, &src.hdr);
+        // Authored dynamic metadata takes precedence over the measurement,
+        // which only fills in what the source did not provide
+        struct pl_hdr_metadata detected = {0};
+        if (pl_get_detected_hdr_metadata(*args->state, &detected)) {
+            src.hdr.max_pq_y  = PL_DEF(src.hdr.max_pq_y,  detected.max_pq_y);
+            src.hdr.avg_pq_y  = PL_DEF(src.hdr.avg_pq_y,  detected.avg_pq_y);
+            src.hdr.scene_avg = PL_DEF(src.hdr.scene_avg, detected.scene_avg);
+            for (int i = 0; i < PL_ARRAY_SIZE(src.hdr.scene_max); i++) {
+                src.hdr.scene_max[i] = PL_DEF(src.hdr.scene_max[i],
+                                              detected.scene_max[i]);
+            }
+        }
         obj = SH_OBJ(sh, args->state, PL_SHADER_OBJ_COLOR_MAP, struct sh_color_map_obj,
                      sh_color_map_uninit);
         if (!obj)
@@ -1670,17 +2034,98 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     if (fabs(tone.input_min - tone.output_min) < 1e-6)
         tone.output_min = tone.input_min;
 
+    // Don't clamp/anchor the tone curve to the infinite-contrast sentinel,
+    // otherwise an active tone map re-lifts true black off zero.
+    tone.input_min  = pl_signal_black(tone.input_min,  tone.input_scaling);
+    tone.output_min = pl_signal_black(tone.output_min, tone.output_scaling);
+
     if (!params->inverse_tone_mapping) {
         // Never exceed the source unless requested, but still allow
-        // black point adaptation
-        tone.output_max = PL_MIN(tone.output_max, tone.input_max);
+        // black point adaptation. Adjust the input lumiance, such that the BPC
+        // is calculated correctly, for the output dynamic range. This also
+        // fixes clipping if the metadata is under-reported, which is actually
+        // quite common for Dolby Vision content.
+        tone.input_max = PL_MAX(tone.input_max, tone.output_max);
+
+        // The curve must cover the tone mapping metric's actual range, not
+        // just the luminance range. Chromatic content carries channel values
+        // far above its CIE Y.
+        const float scene_max = PL_MAX(src.hdr.scene_max[0],
+                PL_MAX(src.hdr.scene_max[1], src.hdr.scene_max[2]));
+        if (scene_max > 0) {
+            tone.input_max = PL_MAX(tone.input_max,
+                pl_hdr_rescale(PL_HDR_NITS, tone.input_scaling, scene_max));
+        }
+    }
+
+    // Physical output floor: under an active dynamic target the curve maps
+    // into a virtual range, and the display black adaptation must keep
+    // referring to the display's real range.
+    const float out_min_phys = tone.output_min;
+    float dt_exposure = 1.0f;
+
+    float scene_avg = src.hdr.scene_avg;
+    if (!(scene_avg > 0) && src.hdr.avg_pq_y > 0)
+        scene_avg = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, src.hdr.avg_pq_y);
+
+    // Tone map into a virtual target T between the display peak P and the
+    // source peak S, and apply the remaining P/T factor as a pure exposure
+    // change in the gain. An exposure change scales the entire image
+    // linearly: trading some average brightness buys headroom for the tone
+    // mapping and the highlights, which gives far better results than
+    // compressing e.g. a 10000 nits source directly into a 203 nits target.
+    if (obj && scene_avg > 0 && !params->inverse_tone_mapping &&
+        tone.input_max > tone.output_max + 1e-4f)
+    {
+        // Smooth maximum of the display peak and a fixed perceptual (PQ)
+        // distance below the scene average: scenes that fit the display
+        // render statically, and only content whose average genuinely
+        // exceeds the display trades brightness for headroom, bounding how
+        // far a bright scene may drift from its native brightness.
+        const float dt_dim = 0.09f, dt_soft = 0.04f;
+        const float p_pq = tone.output_max;
+        const float s_pq = tone.input_max;
+        const float p_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p_pq);
+        const float f_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, scene_avg);
+        const float dt_u = p_pq;
+        const float dt_v = f_pq - dt_dim;
+        const float t_pq =
+            PL_CLAMP(0.5f * (dt_u + dt_v) +
+                     hypotf(0.5f * (dt_u - dt_v), dt_soft),
+                     p_pq, s_pq);
+        if (t_pq > p_pq + 1e-4f && t_pq < s_pq - 1e-4f) {
+            const float t_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, t_pq);
+            dt_exposure = p_nits / t_nits;
+            tone.output_max = t_pq;
+
+            // Keep the black-point compensation inside the virtual curve,
+            // with the floor pre-divided by the exposure so it lands on the
+            // display black after the exposure applies. The curve then
+            // redistributes shadow range perceptually.
+            tone.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, out_min_phys) /
+                dt_exposure);
+
+            if (fabsf(dt_exposure - obj->tone.exposure) > 1e-3f) {
+                PL_DEBUG(sh, "Dynamic tone map target: %.0f nits "
+                         "(display %.0f nits, exposure %.3fx, "
+                         "scene avg %.1f nits)",
+                         t_nits, p_nits, dt_exposure, scene_avg);
+            }
+        }
     }
 
     const int *lut3d_size_def = pl_color_map_default_params.lut3d_size;
+    // Tone mapping and the gamut-mapping source extent share this space
+    pl_matrix3x3 space_mat;
+    const bool use_mast_space = use_mastering_space(&src, &space_mat);
+    const struct pl_raw_primaries *src_space = use_mast_space
+        ? &src.hdr.prim : pl_raw_primaries_get(src.primaries);
+
     struct pl_gamut_map_params gamut = {
         .function        = PL_DEF(params->gamut_mapping, &pl_gamut_map_clip),
         .constants       = params->gamut_constants,
-        .input_gamut     = src.hdr.prim,
+        .input_gamut     = *src_space,
         .output_gamut    = dst.hdr.prim,
         .lut_size_I      = PL_DEF(params->lut3d_size[0], lut3d_size_def[0]),
         .lut_size_C      = PL_DEF(params->lut3d_size[1], lut3d_size_def[1]),
@@ -1703,6 +2148,8 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         .out_min    = &gamut.min_luma,
         .out_max    = &gamut.max_luma,
     ));
+
+    gamut.min_luma = pl_signal_black(gamut.min_luma, PL_HDR_PQ);
 
     // Clip the gamut mapping output to the input gamut if disabled
     if (!params->gamut_expansion && gamut.function->bidirectional) {
@@ -1752,12 +2199,15 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
     pl_fmt gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
+    if (!gamut_fmt)
+        gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_LINEAR);
     if (!gamut_fmt) {
         gamut.function = &pl_gamut_map_saturation;
         can_fast = true;
     }
 
-    bool need_tone_map = !pl_tone_map_params_noop(&tone);
+    bool need_tone_map = !pl_tone_map_params_noop(&tone) ||
+                         dt_exposure != 1.0f;
     bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
 
     if (!args->prelinearized)
@@ -1787,19 +2237,50 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         goto done;
     }
 
+    // Convert the pixel into the tone-mapping RGB space.
+    if (use_mast_space) {
+        GLSL("color.rgb = "$" * color.rgb; \n", SH_MAT3(space_mat));
+        rgb2lms = pl_ipt_rgb2lms(src_space);
+    }
+
+    // Mastering-peak soft clip: reproduce the as-mastered appearance by
+    // folding per-channel excursions above the mastering display's peak
+    // back toward it.
+    float mclip = PL_CLAMP(params->mastering_clip, 0.0f, 1.0f);
+    const float master_nits = args->src.hdr.max_luma;
+    if (mclip > 0.0f && master_nits > 0.0f && master_nits < 9999.0f &&
+        obj && obj->peak.max_y_pq > 0.0f)
+    {
+        // Trust the mastering peak only while the measured scene luminance
+        // stays below it; badly mastered content with wrong metadata would
+        // otherwise be clipped. The trust fades out continuously as the
+        // measurement exceeds the peak, and the measurement is already
+        // temporally smoothed, so a scene brightening past the peak (or a
+        // fade-in ending above it) cannot toggle the clip on and off.
+        const float measured =
+            pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, obj->peak.max_y_pq);
+        mclip *= 1.0f - pl_smoothstep(1.1f, 1.4f, measured / master_nits);
+    } else {
+        mclip = 0.0f;
+    }
+    if (mclip > 1e-3f) {
+        const float knee = 0.95f; // fraction of the peak where rolloff starts
+        const float m_norm = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_NORM, master_nits);
+        #pragma GLSL /* mastering-peak soft clip */                             \
+        {                                                                       \
+        vec3 mcn = color.rgb * ${dynamic float: 1.0f / m_norm};                 \
+        vec3 mct = max(mcn - vec3(${float: knee}), 0.0) *                       \
+                   ${float: 1.0f / (1.0f - knee)};                              \
+        mcn = min(mcn, vec3(${float: knee})) +                                  \
+              ${float: 1.0f - knee} * mct / (1.0 + mct);                        \
+        color.rgb = mix(color.rgb, ${dynamic float: m_norm} * mcn,              \
+                        ${dynamic float: mclip});                               \
+        }
+    }
+
     // Full path: convert input from normalized RGB to IPT
-    GLSL("vec3 lms = "$" * color.rgb;               \n"
-         "vec3 lmspq = %f * lms;                    \n"
-         "lmspq = pow(max(lmspq, 0.0), vec3(%f));   \n"
-         "lmspq = (vec3(%f) + %f * lmspq)           \n"
-         "        / (vec3(1.0) + %f * lmspq);       \n"
-         "lmspq = pow(lmspq, vec3(%f));             \n"
-         "vec3 ipt = "$" * lmspq;                   \n"
-         "float i_orig = ipt.x;                     \n",
-         SH_MAT3(rgb2lms),
-         PL_COLOR_SDR_WHITE / 10000,
-         PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2,
-         lms2ipt);
+    ident_t rgb2lms_i = SH_MAT3(rgb2lms);
+    ipt_convert(sh, rgb2lms_i, lms2ipt, true);
 
     if (params->show_clipping) {
         const float eps = 1e-6f;
@@ -1843,7 +2324,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                  SH_FLOAT_DYN(gain / scale),
                  SH_FLOAT_DYN(-gain / scale * tone.input_min),
                  SH_FLOAT_DYN(tone.output_max - tone.output_min),
-                 SH_FLOAT(tone.output_min));
+                 SH_FLOAT_DYN(tone.output_min));
 
             GLSL("#define tone_map(x) ("$"(x)) \n", linfun);
 
@@ -1863,6 +2344,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                 .priv       = &tone,
             ));
             obj->tone.params = tone;
+            obj->tone.exposure = dt_exposure;
             if (!lut) {
                 SH_FAIL(sh, "Failed generating tone-mapping LUT!");
                 return;
@@ -1876,59 +2358,88 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         }
 
         bool need_recovery = tone.input_max >= tone.output_max;
-        if (need_recovery && params->contrast_recovery && args->feature_map) {
-            ident_t pos, pt;
-            ident_t lowres = sh_bind(sh, args->feature_map, PL_TEX_ADDRESS_CLAMP,
-                                     PL_TEX_SAMPLE_LINEAR, "feature_map",
-                                     NULL, &pos, &pt);
+        // Tone application in the cone (LMS) stage of the IPT model. The
+        // curve is evaluated per cone channel, and the resulting cone
+        // ratios are blended between the source's (chromaticity
+        // preserving) and the converged result (the film response, which
+        // whitens compressed emissive gradients along physiologically
+        // plausible paths) by `film_strength`. Below the knee the curve
+        // is linear, so both endpoints coincide and the application is
+        // exact regardless of strength.
+        const bool use_cr = need_recovery && params->contrast_recovery &&
+                            args->feature_map;
+        if (use_cr)
+            sample_feature_map(sh, args->feature_map);
 
-            // Obtain HF detail map from bicubic interpolation of LF features
-            GLSL("vec2 lpos  = "$";                                 \n"
-                 "vec2 lpt   = "$";                                 \n"
-                 "vec2 lsize = vec2(textureSize("$", 0));           \n"
-                 "vec2 frac  = fract(lpos * lsize + vec2(0.5));     \n"
-                 "vec2 frac2 = frac * frac;                         \n"
-                 "vec2 inv   = vec2(1.0) - frac;                    \n"
-                 "vec2 inv2  = inv * inv;                           \n"
-                 "vec2 w0 = 1.0/6.0 * inv2 * inv;                   \n"
-                 "vec2 w1 = 2.0/3.0 - 0.5 * frac2 * (2.0 - frac);   \n"
-                 "vec2 w2 = 2.0/3.0 - 0.5 * inv2  * (2.0 - inv);    \n"
-                 "vec2 w3 = 1.0/6.0 * frac2 * frac;                 \n"
-                 "vec4 g = vec4(w0 + w1, w2 + w3);                  \n"
-                 "vec4 h = vec4(w1, w3) / g + inv.xyxy;             \n"
-                 "h.xy -= vec2(2.0);                                \n"
-                 "vec4 p = lpos.xyxy + lpt.xyxy * h;                \n"
-                 "float l00 = textureLod("$", p.xy, 0.0).r;         \n"
-                 "float l01 = textureLod("$", p.xw, 0.0).r;         \n"
-                 "float l0 = mix(l01, l00, g.y);                    \n"
-                 "float l10 = textureLod("$", p.zy, 0.0).r;         \n"
-                 "float l11 = textureLod("$", p.zw, 0.0).r;         \n"
-                 "float l1 = mix(l11, l10, g.y);                    \n"
-                 "float luma = mix(l1, l0, g.x);                    \n"
-                 // Mix low-resolution tone mapped image with high-resolution
-                 // tone mapped image according to desired strength.
-                 "float highres = clamp(ipt.x, 0.0, 1.0);           \n"
-                 "float lowres = clamp(luma, 0.0, 1.0);             \n"
-                 "float detail = highres - lowres;                  \n"
-                 "float base = tone_map(highres);                   \n"
-                 "float sharp = tone_map(lowres) + detail;          \n"
-                 "ipt.x = clamp(mix(base, sharp, "$"), "$", "$");   \n",
-                 pos, pt, lowres,
-                 lowres, lowres, lowres, lowres,
-                 SH_FLOAT(params->contrast_recovery),
-                 SH_FLOAT(tone.output_min), SH_FLOAT_DYN(tone.output_max));
+        const float flare_nits =
+            pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_min);
+        const float flare_frac = flare_nits / 10000.0f;
+        const float film_str = PL_CLAMP(params->film_strength, 0.0f, 2.0f);
+        const pl_matrix3x3 lms2rgb_src = pl_ipt_lms2rgb(src_space);
 
-        } else {
+        const struct pl_tone_map_constants *tc = &tone.constants;
+        float knee = tone.input_avg ? tone.input_avg
+                   : PL_MIX(tone.input_min, tone.input_max, tc->knee_default);
+        knee = PL_CLAMP(knee,
+            PL_MIX(tone.input_min, tone.input_max, tc->knee_minimum),
+            PL_MIX(tone.input_min, tone.input_max, tc->knee_maximum));
+        const float knee_in  = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
+                                              knee) / 10000.0f;
+        const float knee_out = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
+            pl_tone_map_sample(knee, &tone)) / 10000.0f;
+        const float knee_gain = fmaxf(knee_out - flare_frac, 1e-9f) /
+                                fmaxf(knee_in, 1e-9f);
 
-            GLSL("ipt.x = tone_map(ipt.x); \n");
-        }
+        ident_t pq_eotf3 = sh_pq_eotf(sh, 3);
+        ident_t pq_eotf1 = sh_pq_eotf(sh, 1);
+        ident_t pq_eotf_inv1 = sh_pq_eotf_inv(sh, 1);
+#pragma GLSL /* tone mapping */                                             \
+        @if (use_cr) {                                                      \
+            /* Detail-preserving recovery: shift down to the low-frequency  \
+             * level, tone map there, re-add the detail. */                 \
+            float tm_d = clamp(ipt.x, 0.0, 1.0) -                           \
+                         clamp(luma, 0.0, 1.0);                             \
+            vec3 tm_lo = clamp(lmspq - vec3(tm_d), 0.0, 1.0);               \
+            vec3 tm_o = mix(vec3(tone_map(lmspq.x), tone_map(lmspq.y),      \
+                                 tone_map(lmspq.z)),                        \
+                            vec3(tone_map(tm_lo.x), tone_map(tm_lo.y),      \
+                                 tone_map(tm_lo.z)) + (lmspq - tm_lo),      \
+                            ${float: params->contrast_recovery});           \
+            tm_o = clamp(tm_o, ${dynamic float: tone.output_min},           \
+                         ${dynamic float: tone.output_max});                \
+        @} else {                                                           \
+            vec3 tm_o = vec3(tone_map(lmspq.x), tone_map(lmspq.y),          \
+                             tone_map(lmspq.z));                            \
+        @}                                                                  \
+        tm_o = $pq_eotf3(tm_o);                                             \
+        /* Chromaticity-preserving endpoint: the maximum RGB channel's      \
+         * gain, so the output channel range is bounded by the curve for    \
+         * any hue */                                                       \
+        float tm_lx = clamp(${const float: PL_COLOR_SDR_WHITE / 10000.0} *  \
+                            max(color.r, max(color.g, color.b)), 0.0, 1.0); \
+        float tm_vx = $pq_eotf_inv1(tm_lx);                                 \
+        float tm_ox = $pq_eotf1(tone_map(tm_vx));                           \
+        float tm_fl = ${dynamic float: flare_frac};                         \
+        float tm_ga = max(tm_ox - tm_fl, 0.0) / max(tm_lx, 1e-9);           \
+        /* The film response weight, per cone channel: proportional to the  \
+         * cone's own source ratio, ramping to the full response as the     \
+         * shoulder attenuation deepens. */                                 \
+        float tm_u = tm_lx > ${dynamic float: knee_in}                      \
+            ? clamp(1.0 - tm_ga * ${dynamic float: 1.0f / knee_gain}, 0.0, 1.0) \
+            : 0.0;                                                          \
+        tm_u *= tm_u;                                                       \
+        vec3 tm_s = clamp(lms * (1.0 /                                      \
+                          max(max(lms.x, max(lms.y, lms.z)), 1e-9)),        \
+                          0.0, 1.0);                                        \
+        vec3 tm_w = ${const float: film_str} * mix(tm_s, vec3(1.0), tm_u);  \
+        vec3 tm_r = mix(lms * (tm_ga *                                      \
+                               ${const float: PL_COLOR_SDR_WHITE / 10000.0}),\
+                        tm_o - vec3(tm_fl), tm_w);                          \
+        float tm_e = ${dynamic float: dt_exposure * 10000.0f / PL_COLOR_SDR_WHITE}; \
+        color.rgb = tm_e * (${SH_MAT3(lms2rgb_src)} *                       \
+                            (vec3(tm_fl) + tm_r));
 
-        // Avoid raising saturation excessively when raising brightness, and
-        // also desaturate when reducing brightness greatly to account for the
-        // reduction in gamut volume.
-        GLSL("vec2 hull = vec2(i_orig, ipt.x);                  \n"
-             "hull = ((hull - 6.0) * hull + 9.0) * hull;        \n"
-             "ipt.yz *= min(i_orig / ipt.x, hull.y / hull.x);   \n");
+        ipt_convert(sh, rgb2lms_i, lms2ipt, false);
     }
 
     if (need_gamut_map) {
@@ -1981,17 +2492,12 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
     // Convert IPT back to linear RGB
-    GLSL("lmspq = "$" * ipt;                        \n"
-         "lms = pow(max(lmspq, 0.0), vec3(1.0/%f)); \n"
-         "lms = max(lms - vec3(%f), 0.0)            \n"
-         "             / (vec3(%f) - %f * lms);     \n"
-         "lms = pow(lms, vec3(1.0/%f));             \n"
-         "lms *= %f;                                \n"
-         "color.rgb = "$" * lms;                    \n",
-         ipt2lms,
-         PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1,
-         10000 / PL_COLOR_SDR_WHITE,
-         SH_MAT3(lms2rgb));
+    ident_t pq_eotf = sh_pq_eotf(sh, 3);
+#pragma GLSL                                                                    \
+    lmspq = $ipt2lms * ipt;                                                     \
+    lms = $pq_eotf(lmspq);                                                      \
+    lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                          \
+    color.rgb = ${SH_MAT3(lms2rgb)} * lms;
 
     if (params->show_clipping) {
         GLSL("if (clip_hi) {                                                \n"
@@ -2012,7 +2518,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     if (need_tone_map) {
         if (params->visualize_lut) {
             float alpha = need_gamut_map ? powf(cosf(params->visualize_theta), 5.0f) : 1.0f;
-            visualize_tone_map(sh, params->visualize_rect, alpha, &tone);
+            visualize_tone_map(sh, params->visualize_rect, alpha, &tone, dt_exposure);
         }
         GLSL("#undef tone_map \n");
     }
